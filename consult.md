@@ -244,3 +244,263 @@ AGENTS.md의 **“Approval of consult.md permits design only.”**에 따라 Cla
 4. `reset()`을 두 번 호출하고 매번 arm 17차원, leg 12차원의 zero action으로 4스텝씩 실행한다. 로봇 상태·관측·보상이 유한하고 생성·리셋·스텝·종료가 예외 없이 끝나야 한다.
 
 이 후속 범위는 별도 `consult.md` 승인 사항이다. 승인 후 Claude에 `DRAFT R1`을 전달하고, 최종 `solution.md`의 승인을 받은 뒤 `APPLY`를 요청한다.
+
+
+## G1 gait 관측·critic 상태 이력 구현안
+
+SINGLE 모드에서 사용자 승인 후 구현안을 적용했다. 위 G1 spinal 기록은 보존했다.
+
+### Conclusion
+
+`G1GaitEnvCfg`에 `observation_history_length`와 `state_history_length`를 둔다. 두 값의 기본값은 각각 `5`다. 현재 제어 스텝을 포함해 각 길이만큼 벡터를 오래된 순서부터 연결한다. 각 값을 `1`로 설정하면 해당 입력의 현재 스텝만 전달한다. 학습과 play 설정이 두 값을 상속한다.
+
+### Logic
+
+- AISL-RL의 `Env.reset()`과 `Env.step()`은 리셋과 스텝 처리가 끝난 뒤 `_get_observations()`와 `_get_states()`를 각각 한 번 호출한다. AISL-RL의 `history_length` 경로는 관측과 상태에 같은 길이를 사용하고 정수형 공간을 전제로 한다. G1 gait의 arm/leg 딕셔너리와 독립 길이를 지원하기 위해 Isaac Lab의 `CircularBuffer`를 직접 사용한다.
+- arm과 leg의 관측에는 각각 버퍼 하나를 둔다. 두 critic은 동일한 전체 관절 상태와 base 상태를 사용하므로 상태 이력은 하나를 쌓아 공유한다. single-agent 경로에서는 기존 `_get_states()`의 `None` 반환을 유지한다.
+- `_reset_idx()`에서 리셋되는 환경의 행만 비운다. 버퍼는 각 새 에피소드의 첫 관측과 상태로 빈 슬롯을 채운다. 리셋되지 않은 환경은 기존 이력에 현재 스텝을 이어 붙인다.
+- 현재 AISL-RL의 `G1_base_env_cfg.py:25`가 가져오는 `G1_23dof.urdf`의 가동 조인트를 그룹 정규식과 대조했다. arm 11개, leg 12개로 프레임당 관측은 각각 `12 + 3 × 11 = 45`, `12 + 3 × 12 = 48`이다. critic은 프레임당 `13 + 3 × 23 = 82`다. 기본 길이에서 관측은 arm `225`차원과 leg `240`차원, critic 상태는 두 에이전트 모두 `410`차원이다. 기본 행동 공간은 실제 관절 수 `11/12`에 맞춘다. 기존 단일 스텝이나 29자유도 구성의 체크포인트와는 네트워크 입출력 크기가 다르다.
+- 현재 URDF에서 `waist_yaw_joint`의 자식 강체는 `torso_link`다. `waist_yaw_link`와 `waist_roll_link`는 없고, Isaac Lab 이름 조회는 매치되지 않는 패턴이 있으면 실패한다. 허용 충돌 목록에서 그 두 이름을 제거하고, 팔 충돌 그룹에서 `torso_link`를 유지하면서 `waist_.*_link` 패턴을 제거한다.
+- Isaac Sim의 첫 생성 시도에서 손목 충돌 강체가 `left_wrist_roll_rubber_hand`와 `right_wrist_roll_rubber_hand`로 노출되는 것을 확인했다. 팔 충돌 그룹의 손목 조회 패턴에 `rubber_hand`를 추가했다.
+- 설정 생성 시와 환경 생성 직전에 공간을 계산한다. 설정 객체를 만든 뒤 두 길이를 수정하더라도 Gym이 실제 텐서와 같은 크기를 사용한다.
+
+### Code
+
+현재 체크아웃 기준 diff다. 설정 파일은 이력 길이 및 Gym 공간을 정의한다. 환경 파일은 이력에 프레임을 추가하고, 이를 평탄화해 반환하며, 리셋된 환경의 이력을 초기화한다.
+
+```diff
+--- a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py
++++ b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py
+@@ -18,11 +18,12 @@
+     episode_length_s = 10.0
+     sim_dt = 1/200
+-    decimation = 4
++    decimation = 4
++    observation_history_length: int = 5  # Number of policy observations, including the current step.
++    state_history_length: int = 5  # Number of critic states, including the current step.
+
+     ## ========== Multi Agent Setting =========== ##
+     possible_agents = ["arm", "leg"]
+-    action_space = {"arm": 17, "leg": 12}
+-    observation_space = {"arm": 63, "leg": 48}
+-    state_space = {"arm": 100, "leg": 100}
++    # Match the configured G1 articulation with 23 movable joints.
++    action_space = {"arm": 11, "leg": 12}
+     num_agents = 2
+     action_scale_factor = {"arm": [0.5, ()],
+@@ -30,6 +31,5 @@
+
+     ## ========== Single Agent Setting ========== ##
+-    # action_space = 29
+-    # observation_space = 101
++    # action_space = 23
+     # num_agents = 1
+     # action_scale_factor = 0.5
+@@ -79,7 +79,5 @@
+                                 "left_ankle_roll_link",
+                                 "right_ankle_pitch_link",
+-                                "right_ankle_roll_link",
+-                                "waist_yaw_link",
+-                                "waist_roll_link"]
++                                "right_ankle_roll_link"]
+
+     # Commander
+@@ -116,6 +114,27 @@
+     current_ang_vel_visualizer_cfg.markers["arrow"].scale = (0.5, 0.5, 0.5)
+
++    def _update_history_spaces(self):
++        observation_length = self.observation_history_length
++        state_length = self.state_history_length
++        if type(observation_length) is not int or observation_length < 1:
++            raise ValueError("observation_history_length must be a positive integer.")
++        if type(state_length) is not int or state_length < 1:
++            raise ValueError("state_history_length must be a positive integer.")
++
++        # Each frame has 12 shared values plus position, velocity, and action per joint.
++        if self.num_agents > 1:
++            self.observation_space = {
++                agent: observation_length * (12 + 3 * action_dim) for agent, action_dim in self.action_space.items()
++            }
++            # The critic also observes base height and receives features for all joints.
++            state_dim = 13 + 3 * sum(self.action_space.values())
++            self.state_space = {agent: state_length * state_dim for agent in self.possible_agents}
++        else:
++            self.observation_space = observation_length * (12 + 3 * self.action_space)
++            self.state_space = 0
++
+     def __post_init__(self):
+         super().__post_init__()
++        self._update_history_spaces()
+         self.events.push_robot.interval_range_s = (4.0, 5.0)
+         self.events.push_robot.params["velocity_range"] = {
+--- a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py
++++ b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py
+@@ -11,4 +11,5 @@
+ from isaaclab.terrains import TerrainImporter
+ from isaaclab.markers import VisualizationMarkers
++from isaaclab.utils.buffers import CircularBuffer
+
+ from isaaclab.utils.math import quat_apply_inverse, yaw_quat, euler_xyz_from_quat, quat_apply, matrix_from_quat
+@@ -24,5 +25,22 @@
+
+     def __init__(self, cfg: G1GaitEnvCfg, render_mode: str | None = None, **kwargs):
++        cfg._update_history_spaces()
+         super().__init__(cfg, render_mode, **kwargs)
++
++        # Store one observation history per policy.
++        policy_ids = self.cfg.possible_agents if self.cfg.num_agents > 1 else ("policy",)
++        self._observation_history = {
++            policy_id: CircularBuffer(
++                max_len=self.cfg.observation_history_length, batch_size=self.num_envs, device=self.device
++            )
++            for policy_id in policy_ids
++        }
++
++        # Both critics receive the same joint and base state.
++        self._state_history = None
++        if self.cfg.num_agents > 1:
++            self._state_history = CircularBuffer(
++                max_len=self.cfg.state_history_length, batch_size=self.num_envs, device=self.device
++            )
+
+         total_body_ids, _ = self.contact_sensors.find_bodies(".*")
+@@ -38,9 +56,8 @@
+
+         self.arm_collision_link_ids, _ = self.contact_sensors.find_bodies([
+-            r"waist_.*_link",
+             r"torso_link",
+             r".*_shoulder_.*_link",
+             r".*_elbow_link",
+-            r".*_wrist_.*_link",
++            r".*_wrist_.*_(?:link|rubber_hand)",
+         ])
+
+@@ -196,5 +213,5 @@
+
+
+-    def _get_observations(self) -> dict[str, torch.Tensor]:
++    def _get_observations(self) -> dict[str, torch.Tensor] | torch.Tensor:
+         if self.cfg.num_agents > 1:
+             # Multi Agent
+@@ -206,7 +223,7 @@
+                         self.projected_gravity,                             # [E, 3]
+                         self.command_inputs_b,                              # [E, 3]
+-                        self.joint_pos[:, self.total_arm_joint_ids],        # [E, 17]
+-                        self.joint_vel[:, self.total_arm_joint_ids],        # [E, 17]
+-                        self.prev_actions["arm"]                            # [E, 17]
++                        self.joint_pos[:, self.total_arm_joint_ids],        # [E, 11]
++                        self.joint_vel[:, self.total_arm_joint_ids],        # [E, 11]
++                        self.prev_actions["arm"]                            # [E, 11]
+                     ],
+                     dim=-1
+@@ -227,5 +244,5 @@
+         else:
+             # Single Agent
+-            observations = torch.cat(
++            observation = torch.cat(
+                 [
+                     self.root_lin_vel_b,                                # [E, 3]
+@@ -233,39 +250,42 @@
+                     self.projected_gravity,                             # [E, 3]
+                     self.command_inputs_b,                              # [E, 3]
+-                    self.joint_pos,                                     # [E, 29]
+-                    self.joint_vel,                                     # [E, 29]
+-                    self.prev_actions,                                  # [E, 29]
+-                ], dim=-1)
+-
+-        return observations
+-
+-
+-    def _get_states(self) -> dict[str, torch.Tensor]:
+-        if self.cfg.num_agents > 1:
+-            # Multi Agent
+-            total_joint_ids = self.total_leg_joint_ids + self.total_arm_joint_ids
+-            shared_states = torch.cat(
+-                [
+-                    self.root_pos_w[:, 2:3],                            # [E, 1]
+-                    self.root_lin_vel_b,                                # [E, 3]
+-                    self.root_ang_vel_b,                                # [E, 3]
+-                    self.projected_gravity,                             # [E, 3]
+-                    self.command_inputs_b,                              # [E, 3]
+-                    self.joint_pos[:, total_joint_ids],                 # [E, 29]
+-                    self.joint_vel[:, total_joint_ids],                 # [E, 29]
+-                    self.prev_actions["leg"],                           # [E, 12]
+-                    self.prev_actions["arm"]                            # [E, 17]
+-                ], dim=-1)
+-
+-            states = {
+-                "arm": shared_states,
+-                "leg": shared_states
+-            }
+-        else:
+-            # Single Agent
+-            states = None
+-
+-        return states
+-
++                    self.joint_pos,                                     # [E, 23]
++                    self.joint_vel,                                     # [E, 23]
++                    self.prev_actions,                                  # [E, 23]
++                ], dim=-1)
++            observations = {"policy": observation}
++
++        # Flatten policy steps in order from oldest to newest.
++        for policy_id, observation in observations.items():
++            history = self._observation_history[policy_id]
++            history.append(observation)
++            observations[policy_id] = history.buffer.flatten(start_dim=1)
++
++        return observations if self.cfg.num_agents > 1 else observations["policy"]
++
++
++    def _get_states(self) -> dict[str, torch.Tensor] | None:
++        if self._state_history is None:
++            return None
++
++        total_joint_ids = self.total_leg_joint_ids + self.total_arm_joint_ids
++        shared_states = torch.cat(
++            [
++                self.root_pos_w[:, 2:3],                            # [E, 1]
++                self.root_lin_vel_b,                                # [E, 3]
++                self.root_ang_vel_b,                                # [E, 3]
++                self.projected_gravity,                             # [E, 3]
++                self.command_inputs_b,                              # [E, 3]
++                self.joint_pos[:, total_joint_ids],                 # [E, 23]
++                self.joint_vel[:, total_joint_ids],                 # [E, 23]
++                self.prev_actions["leg"],                           # [E, 12]
++                self.prev_actions["arm"],                           # [E, 11]
++            ],
++            dim=-1,
++        )
++        self._state_history.append(shared_states)
++        state_history = self._state_history.buffer.flatten(start_dim=1)
++        return {"arm": state_history, "leg": state_history}
++
+
+     def _get_rewards(self) -> torch.Tensor:
+@@ -452,4 +472,10 @@
+         self._robot.reset(env_ids)
+         super()._reset_idx(env_ids)
++
++        # Clear history for environments starting a new episode.
++        for history in self._observation_history.values():
++            history.reset(env_ids)
++        if self._state_history is not None:
++            self._state_history.reset(env_ids)
+
+         # # Gait guidance (Phase scheduler)
+```
+
+### 검증 결과
+
+Isaac Sim 5.1의 headless GPU에서 `AppLauncher`를 먼저 실행하고 로봇 두 대의 `reset()`과 `step()`을 검증했다. 네 가지 길이 조합에서 Gym 및 학습 wrapper의 관측·상태 크기, dtype, device, 시간 순서가 일치했다. 한 환경만 타임아웃시켰을 때 리셋된 행에 새 프레임이 반복됐고, 나머지 행은 이전 이력을 유지했다. 전체 리셋과 G1 자산 및 접촉 센서 초기화도 통과했다.
+
+```bash
+/home/oksusu/Apps/miniconda3/envs/isaaclab/bin/python -B /tmp/spinal-gait-history.r1zS5U/smoke.py 5 5 G1-gait
+/home/oksusu/Apps/miniconda3/envs/isaaclab/bin/python -B /tmp/spinal-gait-history.r1zS5U/smoke.py 5 2 G1-gait
+/home/oksusu/Apps/miniconda3/envs/isaaclab/bin/python -B /tmp/spinal-gait-history.r1zS5U/smoke.py 1 5 G1-gait
+/home/oksusu/Apps/miniconda3/envs/isaaclab/bin/python -B /tmp/spinal-gait-history.r1zS5U/smoke.py 5 1 G1-gait-play
+git diff --check
+```
+
+적용 전에는 실제 Isaac Lab `CircularBuffer`와 모의 환경 텐서로 길이 조합별 동작을 CPU와 `cuda:0`에서 확인했고, 두 설정에서 잘못된 길이를 거부하는 것도 확인했다. 학습과 체크포인트 재생은 검증 범위에 포함하지 않았다.

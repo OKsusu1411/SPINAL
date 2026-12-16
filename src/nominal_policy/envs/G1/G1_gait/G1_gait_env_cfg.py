@@ -17,20 +17,20 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     ## ==================== Environment parameters ==================== ##
     episode_length_s = 10.0
     sim_dt = 1/200
-    decimation = 4         
+    decimation = 4
+    observation_history_length: int = 5  # Number of policy observations, including the current step.
+    state_history_length: int = 5  # Number of critic states, including the current step.
 
     ## ========== Multi Agent Setting =========== ##
     possible_agents = ["arm", "leg"]
-    action_space = {"arm": 17, "leg": 12}                         
-    observation_space = {"arm": 63, "leg": 48}                
-    state_space = {"arm": 100, "leg": 100}
+    # Match the configured G1 articulation with 23 movable joints.
+    action_space = {"arm": 11, "leg": 12}
     num_agents = 2
     action_scale_factor = {"arm": [0.5, ()], 
                            "leg": [0.5, ()]}
 
     ## ========== Single Agent Setting ========== ##  
-    # action_space = 29                     
-    # observation_space = 101                 
+    # action_space = 23
     # num_agents = 1
     # action_scale_factor = 0.5
 
@@ -78,9 +78,7 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     allowed_collision_bodies = ["left_ankle_pitch_link",
                                 "left_ankle_roll_link",
                                 "right_ankle_pitch_link",
-                                "right_ankle_roll_link", 
-                                "waist_yaw_link",
-                                "waist_roll_link"]
+                                "right_ankle_roll_link"]
 
     # Commander
     commands: UniformVelocityCommandCfg = UniformVelocityCommandCfg(
@@ -115,8 +113,29 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     goal_ang_vel_visualizer_cfg.markers["arrow"].scale = (0.5, 0.5, 0.5)
     current_ang_vel_visualizer_cfg.markers["arrow"].scale = (0.5, 0.5, 0.5)
 
+    def _update_history_spaces(self):
+        observation_length = self.observation_history_length
+        state_length = self.state_history_length
+        if type(observation_length) is not int or observation_length < 1:
+            raise ValueError("observation_history_length must be a positive integer.")
+        if type(state_length) is not int or state_length < 1:
+            raise ValueError("state_history_length must be a positive integer.")
+
+        # Each frame has 12 shared values plus position, velocity, and action per joint.
+        if self.num_agents > 1:
+            self.observation_space = {
+                agent: observation_length * (12 + 3 * action_dim) for agent, action_dim in self.action_space.items()
+            }
+            # The critic also observes base height and receives features for all joints.
+            state_dim = 13 + 3 * sum(self.action_space.values())
+            self.state_space = {agent: state_length * state_dim for agent in self.possible_agents}
+        else:
+            self.observation_space = observation_length * (12 + 3 * self.action_space)
+            self.state_space = 0
+
     def __post_init__(self):
         super().__post_init__()
+        self._update_history_spaces()
         self.events.push_robot.interval_range_s = (4.0, 5.0)
         self.events.push_robot.params["velocity_range"] = {
             "x": (-0.5, 0.5), 

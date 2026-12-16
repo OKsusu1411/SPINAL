@@ -10,6 +10,7 @@ import copy
 import isaaclab.sim as sim_utils
 from isaaclab.terrains import TerrainImporter
 from isaaclab.markers import VisualizationMarkers
+from isaaclab.utils.buffers import CircularBuffer
 
 from isaaclab.utils.math import quat_apply_inverse, yaw_quat, euler_xyz_from_quat, quat_apply, matrix_from_quat
 
@@ -23,7 +24,24 @@ class G1GaitEnv(G1BaseEnv):
     cfg: G1GaitEnvCfg
 
     def __init__(self, cfg: G1GaitEnvCfg, render_mode: str | None = None, **kwargs):
+        cfg._update_history_spaces()
         super().__init__(cfg, render_mode, **kwargs)
+
+        # Store one observation history per policy.
+        policy_ids = self.cfg.possible_agents if self.cfg.num_agents > 1 else ("policy",)
+        self._observation_history = {
+            policy_id: CircularBuffer(
+                max_len=self.cfg.observation_history_length, batch_size=self.num_envs, device=self.device
+            )
+            for policy_id in policy_ids
+        }
+
+        # Both critics receive the same joint and base state.
+        self._state_history = None
+        if self.cfg.num_agents > 1:
+            self._state_history = CircularBuffer(
+                max_len=self.cfg.state_history_length, batch_size=self.num_envs, device=self.device
+            )
 
         total_body_ids, _ = self.contact_sensors.find_bodies(".*")
         self.allowed_collision_link_ids, _ = self.contact_sensors.find_bodies(self.cfg.allowed_collision_bodies)
@@ -37,11 +55,10 @@ class G1GaitEnv(G1BaseEnv):
         ])
 
         self.arm_collision_link_ids, _ = self.contact_sensors.find_bodies([
-            r"waist_.*_link",
             r"torso_link",
             r".*_shoulder_.*_link",
             r".*_elbow_link",
-            r".*_wrist_.*_link",
+            r".*_wrist_.*_(?:link|rubber_hand)",
         ])
 
         self.denied_collision_link_leg_ids = [bid for bid in self.leg_collision_link_ids if bid not in self.allowed_collision_link_ids]
@@ -195,7 +212,7 @@ class G1GaitEnv(G1BaseEnv):
         self.cfg.commands.step_dt = self.step_dt
 
 
-    def _get_observations(self) -> dict[str, torch.Tensor]:
+    def _get_observations(self) -> dict[str, torch.Tensor] | torch.Tensor:
         if self.cfg.num_agents > 1:
             # Multi Agent
             observations = {
@@ -205,9 +222,9 @@ class G1GaitEnv(G1BaseEnv):
                         self.root_ang_vel_b,                                # [E, 3]
                         self.projected_gravity,                             # [E, 3]
                         self.command_inputs_b,                              # [E, 3]
-                        self.joint_pos[:, self.total_arm_joint_ids],        # [E, 17]
-                        self.joint_vel[:, self.total_arm_joint_ids],        # [E, 17]
-                        self.prev_actions["arm"]                            # [E, 17]
+                        self.joint_pos[:, self.total_arm_joint_ids],        # [E, 11]
+                        self.joint_vel[:, self.total_arm_joint_ids],        # [E, 11]
+                        self.prev_actions["arm"]                            # [E, 11]
                     ],
                     dim=-1
                 ),
@@ -226,47 +243,50 @@ class G1GaitEnv(G1BaseEnv):
             }
         else:
             # Single Agent
-            observations = torch.cat(
+            observation = torch.cat(
                 [
                     self.root_lin_vel_b,                                # [E, 3]
                     self.root_ang_vel_b,                                # [E, 3]
                     self.projected_gravity,                             # [E, 3]
                     self.command_inputs_b,                              # [E, 3]
-                    self.joint_pos,                                     # [E, 29]
-                    self.joint_vel,                                     # [E, 29]
-                    self.prev_actions,                                  # [E, 29]
-                ], dim=-1) 
+                    self.joint_pos,                                     # [E, 23]
+                    self.joint_vel,                                     # [E, 23]
+                    self.prev_actions,                                  # [E, 23]
+                ], dim=-1)
+            observations = {"policy": observation}
 
-        return observations
+        # Flatten policy steps in order from oldest to newest.
+        for policy_id, observation in observations.items():
+            history = self._observation_history[policy_id]
+            history.append(observation)
+            observations[policy_id] = history.buffer.flatten(start_dim=1)
+
+        return observations if self.cfg.num_agents > 1 else observations["policy"]
 
 
-    def _get_states(self) -> dict[str, torch.Tensor]:
-        if self.cfg.num_agents > 1:
-            # Multi Agent
-            total_joint_ids = self.total_leg_joint_ids + self.total_arm_joint_ids
-            shared_states = torch.cat(
-                [
-                    self.root_pos_w[:, 2:3],                            # [E, 1]
-                    self.root_lin_vel_b,                                # [E, 3]
-                    self.root_ang_vel_b,                                # [E, 3]
-                    self.projected_gravity,                             # [E, 3]
-                    self.command_inputs_b,                              # [E, 3]
-                    self.joint_pos[:, total_joint_ids],                 # [E, 29]
-                    self.joint_vel[:, total_joint_ids],                 # [E, 29]
-                    self.prev_actions["leg"],                           # [E, 12]
-                    self.prev_actions["arm"]                            # [E, 17]
-                ], dim=-1) 
-            
-            states = {
-                "arm": shared_states,
-                "leg": shared_states
-            }
-        else:
-            # Single Agent
-            states = None
+    def _get_states(self) -> dict[str, torch.Tensor] | None:
+        if self._state_history is None:
+            return None
 
-        return states
-    
+        total_joint_ids = self.total_leg_joint_ids + self.total_arm_joint_ids
+        shared_states = torch.cat(
+            [
+                self.root_pos_w[:, 2:3],                            # [E, 1]
+                self.root_lin_vel_b,                                # [E, 3]
+                self.root_ang_vel_b,                                # [E, 3]
+                self.projected_gravity,                             # [E, 3]
+                self.command_inputs_b,                              # [E, 3]
+                self.joint_pos[:, total_joint_ids],                 # [E, 23]
+                self.joint_vel[:, total_joint_ids],                 # [E, 23]
+                self.prev_actions["leg"],                           # [E, 12]
+                self.prev_actions["arm"],                           # [E, 11]
+            ],
+            dim=-1,
+        )
+        self._state_history.append(shared_states)
+        state_history = self._state_history.buffer.flatten(start_dim=1)
+        return {"arm": state_history, "leg": state_history}
+
 
     def _get_rewards(self) -> torch.Tensor:
         # Tracking command
@@ -451,6 +471,12 @@ class G1GaitEnv(G1BaseEnv):
         # Randomization by Event-based randomizer
         self._robot.reset(env_ids)
         super()._reset_idx(env_ids)
+
+        # Clear history for environments starting a new episode.
+        for history in self._observation_history.values():
+            history.reset(env_ids)
+        if self._state_history is not None:
+            self._state_history.reset(env_ids)
 
         # # Gait guidance (Phase scheduler)
         # self.phase[env_ids] = 0
