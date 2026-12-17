@@ -315,16 +315,14 @@ class G1GaitEnv(G1BaseEnv):
         single_contact_rewards = single_contact.float()
 
         # Feet airtime
-        # TODO: 이거 intermidiate에 넣어야 깔끔할 듯
-        is_contact_now = self.contact_sensors.compute_first_contact(self.step_dt)[:, self.ankle_contact_roll_link_ids]  # [E, 2]
-        last_air_time = self.contact_sensors.data.last_air_time[:, self.ankle_contact_roll_link_ids]                 # [E, 2]
-        air_time_rewards = torch.sum((last_air_time - self.cfg.air_time_threshold) * is_contact_now.float(), dim=-1)
-        # air_time_rewards = torch.where(is_standing, torch.ones_like(air_time_rewards), air_time_rewards)
-
-        # TODO: intermidiate 참고용
-        # self.air_time[i] = self.contact_sensors.data.current_air_time[i][:, self.ankle_contact_roll_link_ids] # [Left, Right]
-        # self.contact_time[i] = self.contact_sensors.data.current_contact_time[i][:, self.ankle_contact_roll_link_ids] # [Left, Right]
-        # self.in_contact[i] = self.contact_time[i] > 0.0 # [E, 2 (Left, Right)]
+        # Allow substep timestamp rounding at the control-step boundary.
+        first_contact = self.contact_sensors.compute_first_contact(
+            self.step_dt, abs_tol=0.5 * self.physics_dt
+        )[:, self.ankle_contact_roll_link_ids]
+        last_air_time = self.contact_sensors.data.last_air_time[:, self.ankle_contact_roll_link_ids]
+        # Require a recorded swing before scoring a touchdown.
+        touchdown = first_contact & (last_air_time > 0.0)
+        air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1)
 
         # Termination
         terminate_penalty = -self.reset_terminated.float()
@@ -423,6 +421,8 @@ class G1GaitEnv(G1BaseEnv):
             "Task Reward / Arm_Deviation"         : joint_deviation_reward_arm,
             "Task Reward / Leg_Single_Contact"     : single_contact_rewards,
             "Task Reward / Leg_Feet_Air_Time"      : air_time_rewards,
+            "Diagnostics / Feet_Touchdown_Fraction": touchdown.float().mean(dim=-1),
+            "Diagnostics / Feet_Touchdown_Air_Time_s": (last_air_time * touchdown).mean(dim=-1),
             "Task Reward / Leg_Linear_Velocity"    : lin_vel_rewards,
             "Task Reward / Leg_Hip_XZ_Deviation"  : joint_deviation_reward_hip_xz,
 
