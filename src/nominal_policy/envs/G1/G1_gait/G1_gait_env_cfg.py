@@ -49,19 +49,19 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     w_joint_torque:       float = 1.0e-7
     w_joint_vel:          float = 1.0e-4
     w_deviation_torso:   float = 0.1
-    w_action_rate:       float = 1.0e-3
+    w_action_rate:       float = 1.0e-2
 
     # Leg rewards
-    w_track_lin_vel: float = 6.0
+    w_track_lin_vel: float = 3.0
     w_support_xy:     float = 0.0
-    w_deviation_hip:     float = 1.0
+    w_deviation_hip:     float = 0.2
     w_track_heading: float = 4.0
     # w_limits
     # w_joint_torque_limit
     # w_joint_torque
     # w_joint_vel
-    w_single_contact:     float = 2.0
-    w_feet_air_time:      float = 2.0
+    w_single_contact:     float = 3.0
+    w_feet_air_time:      float = 3.0
     # w_ation_rate
     
     termination_height: float = 0.35
