@@ -101,7 +101,6 @@ class G1GaitEnv(G1BaseEnv):
         self.command_heading    = torch.zeros((self.num_envs, 1), dtype=torch.float, device=self.device)
         self.air_time           = torch.zeros((self.num_envs, 2), dtype=torch.float, device=self.device)
         self.contact_time       = torch.zeros((self.num_envs, 2), dtype=torch.float, device=self.device)
-        self.in_contact         = torch.zeros((self.num_envs, 2), dtype=torch.bool, device=self.device)
         self.foot_pos_w         = torch.zeros((self.num_envs, 2, 3), dtype=torch.float, device=self.device)
         self.foot_rot_w         = torch.zeros((self.num_envs, 2, 4), dtype=torch.float, device=self.device)
 
@@ -114,9 +113,6 @@ class G1GaitEnv(G1BaseEnv):
         self.illegal_force = torch.zeros((self.num_envs, len(self.denied_collision_link_ids), 3), dtype=torch.float, device=self.device)
         self.illegal_leg_force = torch.zeros((self.num_envs, len(self.denied_collision_link_leg_ids), 3), dtype=torch.float, device=self.device)
         self.illegal_arm_force = torch.zeros((self.num_envs, len(self.denied_collision_link_arm_ids), 3), dtype=torch.float, device=self.device)
-
-        # Timer since single foot contact
-        self.single_contact_timer = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
 
         # Gait guidance (Foot State)
         self.foot_on_swing = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device) # True foot is on command (=swing)
@@ -307,12 +303,10 @@ class G1GaitEnv(G1BaseEnv):
         tilting = torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1)
         upright_rewards = torch.exp(-tilting / 0.2**2)
 
-        # Single foot contact
-        single_contact = self.single_contact_timer >= self.cfg.single_contact_window
-        # single_contact_rewards = torch.where(is_standing,
-        #                                      torch.ones_like(single_contact, dtype=torch.float),
-        #                                      single_contact.float())
-        single_contact_rewards = single_contact.float()
+        # Measure uninterrupted single support for the current stance foot.
+        single_support_time = torch.minimum(self.contact_time, self.air_time.flip(dims=(1,))).amax(dim=1)
+        # Scale support duration to a maximum reward of one.
+        single_contact_rewards = (single_support_time >= self.cfg.single_contact_window).float()
 
         # Feet airtime
         # Allow substep timestamp rounding at the control-step boundary.
@@ -322,7 +316,7 @@ class G1GaitEnv(G1BaseEnv):
         last_air_time = self.contact_sensors.data.last_air_time[:, self.ankle_contact_roll_link_ids]
         # Require a recorded swing before scoring a touchdown.
         touchdown = first_contact & (last_air_time > 0.0)
-        air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1)
+        air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1).clamp_min(0.0)
 
         # Termination
         terminate_penalty = -self.reset_terminated.float()
@@ -544,20 +538,7 @@ class G1GaitEnv(G1BaseEnv):
         # Information related to Contact
         self.air_time[i] = self.contact_sensors.data.current_air_time[i][:, self.ankle_contact_roll_link_ids] # [Left, Right]
         self.contact_time[i] = self.contact_sensors.data.current_contact_time[i][:, self.ankle_contact_roll_link_ids] # [Left, Right]
-        self.in_contact[i] = self.contact_time[i] > 0.0 # [E, 2 (Left, Right)]
-        
-        # Single foot contact timer
-        num_contacts = torch.sum(self.in_contact[i], dim=-1)
-        single_contact = (num_contacts == 1)
-        if env_ids is not None:
-            # Update only reset env
-            self.single_contact_timer[i] = 0.0
-        else:
-            # Add step_dt into timer when single foot contact
-            self.single_contact_timer[i] = torch.where(single_contact,
-                                                       self.single_contact_timer[i] + self.step_dt,
-                                                       torch.zeros_like(self.single_contact_timer[i]))
-            
+
         # # Gait guidance (Phase scheduler)
         # self.foot_pos_w[i] = self._robot.data.body_link_pos_w[i][:, self.ankle_x_link_ids] # [Left, Right]
         # self.foot_rot_w[i] = self._robot.data.body_link_quat_w[i][:, self.ankle_x_link_ids] # [Left, Right]

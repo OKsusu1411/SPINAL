@@ -43,25 +43,25 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     w_termination:        float = 200
 
     # Arm rewards
-    w_deviation_arm:     float = 0.1
+    w_deviation_arm:     float = 1.0e-2
     w_limits:            float = 10.0
     w_joint_torque_limit: float = 1.0e-5
     w_joint_torque:       float = 1.0e-7
     w_joint_vel:          float = 1.0e-4
-    w_deviation_torso:   float = 0.1
-    w_action_rate:       float = 1.0e-2
+    w_deviation_torso:   float = 1.0e-2
+    w_action_rate:       float = 1.0e-1
 
     # Leg rewards
-    w_track_lin_vel: float = 3.0
+    w_track_lin_vel: float = 5.0
     w_support_xy:     float = 0.0
-    w_deviation_hip:     float = 0.2
+    w_deviation_hip:     float = 1.0e-2
     w_track_heading: float = 4.0
     # w_limits
     # w_joint_torque_limit
     # w_joint_torque
     # w_joint_vel
-    w_single_contact:     float = 3.0
-    w_feet_air_time:      float = 3.0
+    w_single_contact:     float = 4.0
+    w_feet_air_time:      float = 4.0
     # w_ation_rate
     
     termination_height: float = 0.35
@@ -71,8 +71,8 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     # ===== Gait guidance ===== #
     time_period = 0.35
     z_c = 0.75
-    single_contact_window = 0.5     # [s] single-foot contact minimum threshold
-    air_time_threshold = 0.8        # [s] target swing duration
+    single_contact_window = 0.2     # [s] duration for full single-support reward
+    air_time_threshold = 0.3        # [s] target swing duration
 
     ## ============== Self collision =============== ##
     allowed_collision_bodies = ["left_ankle_pitch_link",
