@@ -8,6 +8,7 @@ from isaaclab.markers.config import BLUE_ARROW_X_MARKER_CFG, GREEN_ARROW_X_MARKE
 
 from lib.domain_randomizer.commander import UniformVelocityCommandCfg
 from lib.env.G1.base.G1_base_env_cfg import G1BaseEnvCfg
+from .G1_gait_phase_plotter import GaitPhasePlotter
 
 # Training Environment
 @configclass
@@ -139,3 +140,12 @@ class G1GaitPhaseEnvCfg(G1BaseEnvCfg):
             "roll": (-2.5, 2.5),
             "pitch": (-2.5, 2.5)
         }
+
+
+@configclass
+class G1GaitPhasePlayEnvCfg(G1GaitPhaseEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 1
+        self.plotter = GaitPhasePlotter
+        self.viz_data = {key: 0.0 for key in GaitPhasePlotter.KEYS}

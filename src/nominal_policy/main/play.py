@@ -368,9 +368,10 @@ def main():
 
         # Plot Phase
         if plot is not None:
-            done = terminated[0] | truncated[0]
-            plot.append(viz_data=infos["viz_data"], episode_end=done)
-
+            done = bool(terminated[0] | truncated[0])
+            plot.append(viz_data=next_infos["viz_data"], episode_end=done)
+            # plot.append(viz_data=infos["viz_data"], episode_end=done)
+            # NOTE: temp
 
         # Video update
         if timestep == args_cli.video_length:

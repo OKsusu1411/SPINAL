@@ -606,3 +606,60 @@ def smooth_sqr_wave(phase):
     p = 2.*torch.pi*phase
     eps = 0.2
     return torch.sin(p) / torch.sqrt(torch.sin(p)**2. + eps**2.)
+
+
+class G1GaitPhasePlayEnv(G1GaitPhaseEnv):
+    def __init__(self, cfg, render_mode=None, **kwargs):
+        super().__init__(cfg, render_mode, **kwargs)
+        self.eval_foot_ids, _ = self._robot.find_bodies(
+            ["left_ankle_roll_link", "right_ankle_roll_link"], preserve_order=True
+        )
+
+    def _get_rewards(self):
+        rewards = super()._get_rewards()
+        sensor = self.contact_sensors
+        cols = self.ankle_contact_roll_link_ids
+        data = sensor.data
+        tolerance = 0.5 * self.physics_dt
+        last_air = data.last_air_time[:, cols]
+        last_stance = data.last_contact_time[:, cols]
+        touchdown = sensor.compute_first_contact(self.step_dt, abs_tol=tolerance)[:, cols] & (last_air > 0)
+        liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tolerance)[:, cols] & (last_stance > 0)
+        offsets = self.processed_actions
+        if not isinstance(offsets, dict):
+            offsets = {
+                "arm": offsets[:, self.total_arm_joint_ids],
+                "leg": offsets[:, self.total_leg_joint_ids],
+            }
+        ankle_pos = self._robot.data.body_link_pos_w[:, self.eval_foot_ids] - self.scene.env_origins[:, None]
+        ankle_vel = self._robot.data.body_link_lin_vel_w[:, self.eval_foot_ids, :2]
+        values = {
+            "command_xy": self.command_inputs_yaw[:, :2],
+            "velocity_xy": self.vel_yaw[:, :2],
+            "heading_error_deg": torch.rad2deg(wrap_to_pi(self.command_heading - self.root_heading)).squeeze(-1),
+            "root_height_m": self.root_pos_w[:, 2],
+            "target_height_m": self.z_c,
+            "tilt_deg": torch.rad2deg(torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1))),
+            "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
+            "arm_offset_rad": offsets["arm"],
+            "leg_offset_rad": offsets["leg"],
+            "contact": self.in_contact,
+            "foot_force_bw": data.net_forces_w[:, cols, 2] / (
+                self.total_mass[:, None] * abs(self.cfg.sim.gravity[2])
+            ),
+            "ankle_pos_m": ankle_pos,
+            "ankle_speed_mps": ankle_vel.norm(dim=-1),
+            "touchdown": touchdown,
+            "liftoff": liftoff,
+            "last_air_time_s": last_air,
+            "last_contact_time_s": last_stance,
+            "phase": self._get_phase(),
+            "terminated": self.reset_terminated,
+            "timeout": self.reset_time_outs,
+        }
+        # Preserve the terminal sample before automatic reset.
+        self.extras["viz_data"] = {key: value.detach().clone() for key, value in values.items()}
+        return rewards
+
+    def _update_viz_data(self):
+        return self.extras
