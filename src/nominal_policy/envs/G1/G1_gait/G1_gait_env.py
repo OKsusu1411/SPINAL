@@ -26,6 +26,10 @@ class G1GaitEnv(G1BaseEnv):
     def __init__(self, cfg: G1GaitEnvCfg, render_mode: str | None = None, **kwargs):
         cfg._update_history_spaces()
         super().__init__(cfg, render_mode, **kwargs)
+        if cfg.collect_arl_metrics:
+            feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
+            self.arl_foot_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
+            self.arl_contact_ids, _ = self.contact_sensors.find_bodies(feet, preserve_order=True)
 
         # Store one observation history per policy.
         policy_ids = self.cfg.possible_agents if self.cfg.num_agents > 1 else ("policy",)
@@ -409,6 +413,8 @@ class G1GaitEnv(G1BaseEnv):
             # ==========================================
             # Task Reward (+)
             # ==========================================
+            "Task Reward / Common_Height": height_rewards,
+            "Task Penalty / Common_Termination": terminate_penalty,
             "Task Reward / Common_Flat"            : upright_rewards,
             "Task Reward / Common_Heading"         : heading_rewards,
             "Task Reward / Common_Torso_Deviation": joint_deviation_reward_torso,
@@ -456,8 +462,50 @@ class G1GaitEnv(G1BaseEnv):
         died_ang = torch.norm(self.root_ang_vel_b[:, :3], dim=-1) >= self.cfg.termination_ang_vel
         
         died = (died_fall & died_collision) | died_ang
+        if self.cfg.collect_arl_metrics:
+            self._collect_arl_metrics(died, time_out)
         return died, time_out
 
+
+    def _collect_arl_metrics(self, terminated, timeout):
+        """Capture pre-reset physical metrics and terminal flags for train and play."""
+        sensor = self.contact_sensors
+        cols = self.arl_contact_ids
+        data = sensor.data
+        stance = data.current_contact_time[:, cols]
+        air = data.current_air_time[:, cols]
+        last_air = data.last_air_time[:, cols]
+        last_stance = data.last_contact_time[:, cols]
+        tol = 0.5 * self.physics_dt
+        touchdown = sensor.compute_first_contact(self.step_dt, abs_tol=tol)[:, cols] & (last_air > 0)
+        liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tol)[:, cols] & (last_stance > 0)
+        arm_delta = self.actions["arm"] - self.prev_actions["arm"]
+        leg_delta = self.actions["leg"] - self.prev_actions["leg"]
+        values = {
+            "command_world_xy": self.command_inputs_w[:, :2],
+            "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
+            "command_xy": self.command_inputs_yaw[:, :2],
+            "velocity_xy": self.vel_yaw[:, :2],
+            "heading_rad": wrap_to_pi(self.command_heading - self.root_heading).squeeze(-1),
+            "tilt_rad": torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1)),
+            "root_height_m": self.root_pos_w[:, 2],
+            "root_pos_w": self.root_pos_w,
+            "contact": stance > 0,
+            "touchdown": touchdown,
+            "liftoff": liftoff,
+            "last_air_s": last_air,
+            "last_stance_s": last_stance,
+            "single_support_s": torch.minimum(stance, air.flip((1,))).amax(dim=1),
+            "ankle_speed_mps": self._robot.data.body_link_lin_vel_w[:, self.arl_foot_ids, :2].norm(dim=-1),
+            "arm_action_rate_sq": arm_delta.square().mean(-1) / self.step_dt ** 2,
+            "leg_action_rate_sq": leg_delta.square().mean(-1) / self.step_dt ** 2,
+            "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(-1),
+            "speed_mps": self.root_lin_vel_w[:, :2].norm(dim=-1),
+            "terminated": terminated,
+            "timeout": timeout,
+        }
+        self.extras["arl_metrics"] = {key: value.detach().clone()
+                                      for key, value in values.items()}
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:

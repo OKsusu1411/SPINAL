@@ -1,493 +1,769 @@
-# Codex–Claude 자동 RL Reward Shaping
+# G1-gait Automatic RL — 구현 및 동작 검증
 
 ## Conclusion
 
-현재 SPINAL에 독립적인 정책 평가 모듈과 실험 실행 인터페이스를 추가한다. Codex는 학습 실행, 결과 분석, 다음 실험 결정 및 검증을 담당하고 Claude는 보행 문제의 원인 분석과 보상 설계를 담당한다. Python은 학습과 평가를 결정된 조건대로 실행하고 결과를 저장한다.
+사용자가 승인한 Automatic RL 구조를 SPINAL에 적용했다. Codex와 Claude는 동일한 원자료를 독립적으로 분석한 뒤 서로의 reward shaping 가설을 비판하고 기존 reward weight만 조절한다. Train, play, 분석·review, 결과 저장을 별도의 trial에서 반복한다.
 
-첫 적용 대상은 `G1-gait`, MAPPO, Shared model이다. 현재 등록된 환경은 실제로 23개 관절(arm 11, leg 12), 제어 주기 0.02초, 에피소드 길이 10초를 사용한다. `G1-gait-phase`에도 같은 물리적 평가지표를 향후 적용할 수 있다. 초기 보상은 현재 작업 트리의 값을 그대로 baseline으로 사용한다.
+- 기본 n=6은 성공적으로 종료되고 산출물 검증까지 통과한 학습 횟수이며 baseline을 포함한다.
+- 실패/중단 attempt는 n에 포함하지 않는다. 첫 학습 오류 이후에는 같은 후보를 새 trial 디렉터리에서 자율 재시도한다.
+- 2회 연속 학습 오류가 발생하면 ARL을 종료하고 repository의 consult.md를 디버깅용으로 새로 작성하여 사용자와 원인 및 수정 방향을 검토한다. 성공이나 중단은 연속 오류 횟수를 초기화한다.
+- 사용자 명시적 중단/feedback은 즉시 다음 학습을 정지하고 현재 process를 정리한다. 수정된 protocol과 metric, shaping 방식을 기록한 뒤 user 지시에 따라 재개한다.
+- 마지막 성공 학습의 평가, adversarial review, 지정된 추가 seed 평가 및 종합 보고서까지 마치면 await 상태로 종료한다.
+- 새로운 함수/메서드에 영어 핵심 docstring을 작성했다. Claude에게 G1 평가 adapter와 play entry point의 소스 분석 및 작성을 분담하고 Codex가 실제 시뮬레이션과 통합 검증을 수행했다.
 
-1. 먼저 보상 가중치와 독립된 평가기를 구현한다.
-2. 학습 실행마다 seed, timestep, 보상 설정, 체크포인트와 평가 결과를 저장한다.
-3. 동일 조건의 baseline 및 candidate를 비교해 실제 보행 성능의 개선 여부를 판단한다.
-4. 승인된 실험 예산과 파라미터 범위에서 Codex가 반복 실행한다. 보상 수식 수정은 global AGENTS.md에 따라 `consult.md`에 근거와 코드안을 제시하고 승인받아 적용한다.
+현재 검증 단계에서 연구용 reward weight는 변경하지 않았다. 기본 4096환경 × 63,984 step의 장기 학습은 사용자의 ARL 시작 지시에 따라 진행한다.
 
 ## Logic
 
-### 1. 자동 실행 구조
+### ARL 초기 protocol
+
+`src/nominal_policy/envs/G1/G1_gait/cfg/arl_protocol.json`에 기본값을 저장했다. MAPPO Shared, train seed 42, 4096 env, 63,984 control step, evaluation seed 101, 4 env × 6 episode, 최종 confirmation seed 201 및 301이다. 기본 G1 episode는 10초, physics step 0.005초, control step 0.02초다. n은 시작 시 변경할 수 있다.
+
+| Wave | Env 0 | Env 1 | Env 2 | Env 3 |
+| --- | --- | --- | --- | --- |
+| 0 | Stand | Slow | Normal | Fast |
+| 1 | Forward-left | Forward-right | Stand → walk | Walk → stand |
+| 2 | Stand + forward push | Normal + lateral push | Fast + backward push | Slow + roll push |
+| 3 | Normal | Fast | Forward-left | Forward-right |
+| 4 | Stand + lateral push | Normal + combined push | Start/stop + pitch push | Diagonal + lateral push |
+| 5 | Slow + backward push | Fast + lateral push | Walk → stand + push | Stand → walk + push |
+
+Slow/normal/fast의 기본 속도는 0.4/0.8/1.2 m/s, diagonal은 (0.8, ±0.5) m/s이다. 각 wave의 실제 command와 push 시간 및 크기는 manifest에 기록한다. 처음 종료된 episode만 계산하고 다음 자동 reset episode는 평가에서 제외한다. Stand와 moving metric은 분리한다. 기존 training reward와 domain randomization을 유지하며, evaluation에서만 schedule을 적용한다.
+
+| Metric | 측정 |
+| --- | --- |
+| Train | raw/weighted rewards, episode length, policy/value/entropy loss, KL, learning rate, 물리 metric |
+| Safety / tracking | failure, survival, velocity/heading RMSE, tilt RMS/p95, root height, vertical velocity |
+| Gait / contact | cadence, stance/swing, alternation, 비대칭, single/double support, flight, stance ankle speed |
+| Standing | drift, speed RMS, touchdown, support |
+| Smoothness / effort | action rate RMS, absolute mechanical work per distance |
+| Recovery | 계획 event 성공률, event 실행률, 실제 실행 event의 조건부 recovery rate, 회복 시간 및 peak error/tilt |
+
+Gait score는 moving segment에만 적용하며 alternation 0.50, 좌우 cadence balance 0.25, min cadence의 1 Hz 정규화 값 0.25를 사용한다. 초기 recovery gate는 velocity error ≤0.2 m/s, tilt ≤0.2 rad를 0.5초 유지하는 시점이며 protocol에서 수정할 수 있다. 사용자 피드백은 version이 붙은 protocol로 관리하고 필요한 경우 원시 trajectory 재집계 또는 checkpoint 재평가를 통해 비교한다.
+
+### 진행 상태와 중단
 
 ```mermaid
 flowchart TD
-    A[Initial reward configuration] --> B[Train baseline]
-    B --> C[Fixed checkpoint evaluation]
-    C --> D[Metric report and diagnostics]
-    D --> E[Codex analysis]
-    E --> F[Claude reward hypothesis]
-    F --> G[Codex review and candidate config]
-    G --> H[Train candidate]
-    H --> I[Same evaluation protocol]
-    I --> J{Acceptance criteria met?}
-    J -->|Yes| K[Update best candidate]
-    J -->|No| L[Keep best candidate]
-    K --> M{Budget or goal reached?}
-    L --> M
-    M -->|No| E
-    M -->|Yes| N[Final report and checkpoint]
+    A[Prepare protocol and trial] --> B[Train]
+    B --> C{Verified success?}
+    C -->|Yes| D[Increment successful count]
+    C -->|First error| E[New attempt with same weights]
+    E --> B
+    C -->|Two consecutive errors| F[Rewrite debugging consult and stop]
+    C -->|Interruption| G[Preserve partial artifacts]
+    G --> H[Resume on user direction if user interrupted]
+    D --> I[Play ARL]
+    I --> J[Codex and Claude independent review]
+    J --> K[Cross critique and resolution]
+    K --> L{Successful count reaches n?}
+    L -->|No| A
+    L -->|Yes| M[Confirmation evaluation and final report]
+    M --> N[Awaiting user feedback]
 ```
 
-| 담당 | 수행 작업 |
-| --- | --- |
-| Codex | 실험 예산 관리, 프로세스 실행 및 종료 확인, TensorBoard/JSON 결과 분석, 가설 검증, 후보 채택 및 최종 보고 |
-| Claude Code | 문제가 되는 reward term과 물리적 행동의 관계 분석, 수정 가설 작성, 승인된 범위의 코드 작성 |
-| Python runner | 정해진 train/eval 명령 호출, 종료 코드와 체크포인트 확인, 실행 기록 저장 |
-| Evaluation module | 고정된 평가 조건에서 보상과 독립적으로 정책 성능 산출 |
+Supervisor는 외부 subprocess를 실행하고 stdout/stderr를 파일에 저장한다. Herdr 관리 pane에서 실행할 때는 별도 shell pane을 우선 사용한다. 현재 작업 세션에서는 HERDR_ENV가 설정되지 않아 별도 shell subprocess를 사용했다. Child는 1초마다 확인하고 상태 JSON은 약 30초마다 저장한다. Codex는 약 60초 간격으로 작은 JSON을 읽으며 10분 heartbeat 정체 시 log tail, GPU 및 process 상태로 원인을 확인한다. 성공은 정상 종료 코드, 목표 step/episode, checkpoint, 유효한 metric CSV/plot 및 실제 영상이 모두 충족되어야 한다.
 
-Codex에게 한 번에 반복 학습을 지시할 때 `max_trials`, `training_steps`, `num_envs`, `gpu_time_budget`, `allowed_reward_parameters`, `acceptance_criteria`를 승인한다. 학습이나 평가 실패 시 해당 후보 상태를 `failed`로 기록하고 best policy는 유지한다. 프로세스 재시작 시 저장된 결과를 읽어 완료된 실험을 재사용한다. Claude의 제안에는 원인 가설, 변경할 수식 또는 파라미터 하나, 예상 metric 변화와 비교 실험을 포함한다.
+User STOP 발생 시 자율적 후속 학습을 정지한다. Child에게 별도 stop sentinel을 전달하고 rollout/step 경계 cleanup을 기다린다. 필요할 경우 owned process group에만 SIGTERM/SIGKILL을 전달한다. 명시적 사용자 중단은 사용자 지시 이후 재개하고 복구 가능한 비사용자 중단/첫 실패는 다음 attempt에서 다시 실행한다. 두 연속 실패 시 debug consult를 생성하고 추가 실행을 금지한다.
 
-### Codex–Claude 실험 반복 방식
+각 agent는 학습 대기 중 context 사용량이 50% 이상이면 experiment 및 review 상태를 저장한 후 interactive session의 /compact를 수행한다. 현재 Claude CLI non-interactive 검토에서는 직접 slash command를 사용할 수 없으므로 영속 파일을 통해 세션 간 작업 상태를 전달했다.
 
-실험 초기에는 별도의 agent orchestration 패키지 없이 Codex 세션이 반복을 관리한다. Claude Code를 현재 terminal pane에서 실행하고 두 agent는 동일한 trial 디렉터리의 파일을 읽는다. Codex는 다음 순서로 작업한다.
-
-1. `run_trial()` 실행 후 프로세스 종료와 `results.json` 완성을 확인한다.
-2. 최근 학습 곡선, scenario별 평가, best trial과의 차이를 분석한다.
-3. Claude에게 baseline과 candidate의 보고서, 관련 reward 수식, 허용된 변경 범위를 전달한다. Claude가 분석 및 다음 가설을 작성한다.
-4. Codex가 가설을 검토하고 승인 범위 안의 `proposal.json`을 작성해 다음 실험을 수행한다.
-5. 고정 평가 기준으로 후보를 채택하거나 기각하고, 예산 소진 시 최종 checkpoint와 실험 이력을 보고한다.
-
-실험 중에는 실제 프로세스 상태를 확인해 하나의 GPU에서 학습과 평가가 동시에 시작되지 않게 한다. Codex/Claude 세션이 중단되어도 저장한 trial 이력으로 마지막 완료된 실험부터 이어갈 수 있다. 향후 agent 자동 호출이 필요하면 동일한 파일 인터페이스를 사용하는 방식으로 확장한다.
-
-### 2. 평가 프로토콜
-
-학습 reward는 최적화 목적이며 가중치와 수식을 수정하면 scale도 달라진다. 정책 채택은 단위가 고정된 물리적 지표로 판단한다. 기존 `G1_gait_phase_plotter.py:74–116`에 velocity RMSE, tilt, swing/stance, cadence, 발 속도 등이 이미 구현되어 있으므로 해당 정의를 공통 지표의 출발점으로 사용한다.
-
-| 조건 | 초기 제안 |
-| --- | --- |
-| Evaluation task | `G1-gait`, deterministic inference |
-| 명령 속도 (m/s) | `(0.4, 0)`, `(0.8, 0)`, `(1.2, 0)`, `(0.8, -0.5)`, `(0.8, 0.5)` |
-| 명령 기준 좌표 | 초기 로봇 기준으로 설정한 뒤 world frame에서 유지 |
-| Disturbance | 동일 명령에 대해 push 비활성/활성 조건 각각 평가 |
-| 평가 seed | 예시 101, 102, 103. 최종 확인에는 별도의 seed 사용 |
-| 평가 환경 수 | seed와 scenario당 64개, 첫 에피소드 하나씩 |
-| 학습 조건 | 동일 환경 수, rollout 수, 초기화 방식 및 학습 seed |
-
-초기 검증은 2–8개 환경에서 수행하고 실제 학습 예산은 사용자가 결정한다. Baseline과 candidate 모두 동일한 최종 학습 timestep의 체크포인트를 사용한다. 최초 가중치 탐색은 동일 seed의 scratch 학습으로 비교하며 새 보상에 맞지 않는 critic/optimizer 상태를 물려받는 문제와 기존 checkpoint의 영향을 줄인다. 중간 체크포인트로 후보를 선별한 경우 최종 후보에 동일한 전체 학습 예산을 부여한다.
-
-### 3. RL metrics
-
-| 지표 | 수학적 정의 및 단위 | 목표 |
-| --- | --- | --- |
-| Failure rate | 비정상 종료한 episode / 평가 episode | 감소 |
-| Survival time | 종료까지의 제어 스텝 × `step_dt` (s) | 증가 |
-| Velocity RMSE | `sqrt(mean(||v_xy - v_cmd_xy||²))` (m/s) | 감소 |
-| Heading RMSE | `sqrt(mean(wrap_to_pi(heading_cmd - heading)²))` (rad) | 감소 |
-| Tilt RMS | `sqrt(mean(acos(clamp(-gravity_b_z, -1, 1))²))` (rad) | 감소 |
-| Left/right swing time | 각 발의 유효 touchdown에서 직전 `last_air_time` (s) | 속도별 목표 범위 |
-| Left/right cadence | 각 발의 touchdown 횟수 / episode 시간 (Hz) | 속도별 목표 범위 |
-| Alternation ratio | 시간순 단일 발 touchdown 중 반대 발로 교대한 전이 / 전체 유효 전이 | 증가 |
-| Single support | 현재 접촉 발이 하나인 스텝의 비율 및 해당 지지 시간 (s) | 목표 범위 |
-| Double-flight ratio | 두 발이 모두 공중인 스텝 비율 | 목표 범위 |
-| Stance ankle speed | 접촉 상태에서 발목 링크의 수평 이동 속도 RMS (m/s) | 감소 |
-| Action rate RMS | `sqrt(mean((a_t - a_(t-1))²)) / step_dt` (1/s, raw action) | 감소 |
-| Mechanical work per distance | `sum(abs(torque * joint_vel)) * dt` 적분 / 이동 거리 (J/m) | 감소 |
-| Disturbance survival | push 활성 조건의 failure rate와 survival time | 개선 |
-
-실패는 현재 `_get_dones()`가 반환하는 termination 기준이다. 추후 실제 낙상과 각속도 초과를 별도로 집계할 수 있다. 발목 속도는 slip의 대리지표이며, 에너지는 관절 기계적 일의 절댓값 근사치다. Push 이후 회복 시간과 성공률은 고정된 perturbation 시점과 복구 허용 오차를 정의한 뒤 추가한다.
-
-발별 touchdown이 없는 경우 swing time을 `null`로 기록하고 표본 수를 제공한다. 양발 동시 touchdown은 교대에 실패한 전이로 처리한다. 에피소드마다 독립적으로 계산한 뒤 scenario/seed별 평균과 p95를 집계한다. 짧게 생존한 정책이 낮은 tracking error로 채택되는 문제를 막기 위해 failure rate와 survival time을 우선 검사한다.
-
-기존 TensorBoard의 `Task Reward / ...`, `Task Penalty / ...`는 원인 분석에 사용한다. 현재 `Diagnostics / Feet_Touchdown_Air_Time_s`는 착지 없는 스텝에서 0을 포함하는 값이다. 평가기는 착지 이벤트에서 직접 시간을 읽는다. 학습 중 policy/value loss 및 KL도 함께 수집해 학습 실패를 구분한다.
-
-### 4. Candidate 채택 및 reward 수정
-
-초기 baseline 측정 후 허용 오차를 확정한다. 아래는 논의용 초기값이다.
-
-| 순서 | 조건 | 초기 허용 오차 예시 |
-| --- | --- | --- |
-| 1 | 모든 scenario에서 termination/survival 검사 | failure rate 증가 2%p 이하, 평균 survival 감소 2% 이하 |
-| 2 | 명령 추종 성능 보존 | velocity RMSE 증가 5% 이하, heading RMSE 증가 5% 이하 |
-| 3 | 안정성/움직임 지표 보존 | tilt RMS 증가 5% 이하, action rate 또는 ankle speed의 악화 검토 |
-| 4 | 선택한 목표 개선 | 예시 alternation ratio 0.05 증가 또는 swing asymmetry 10% 감소 |
-
-각 trial은 하나의 가설을 가진다. 예를 들어 좌우 교대가 낮고 한쪽 touchdown 빈도가 거의 0이면 single-support reward가 지속적인 한발 서기를 유도하는지 확인한다. 분석 보고서에 기존 수식, raw metric, 수정 이유, 기대되는 부작용, candidate 설정을 모두 기록한다. 값의 의미와 단위가 명시된 reward 설정만 자동 수정 대상으로 허용한다.
-
-초기에는 `w_single_contact`, `w_feet_air_time`, `single_contact_window`, `air_time_threshold`, `w_action_rate`, `w_track_lin_vel` 등 사용자가 승인한 가중치 및 threshold만 탐색한다. 새로운 수식이 필요하면 기존 global AGENTS.md의 consult 승인 절차를 따른다.
-
-### 5. 실험 결과 구조
+### 산출물
 
 ```text
-logs/reward_shaping/<experiment_id>/
-    experiment.json
-    trials/
-        000_baseline/
-            proposal.json
-            train/agent_<step>.pt
-            train/events.out.tfevents.*
-            train.log
-            eval/<scenario>_<seed>.json
-            decision.json
-        001_candidate/
-            ...
-    best.json
+logs/ARL/G1-gait/<experiment>/
+    protocol.json, protocols/, feedback.md, status.json, REPORT.md
+    source_snapshot/, comparison.csv, comparison_v<version>.png, best.json
+    trial_000/
+        proposal.json, weights.json, weight_overrides.json
+        train/{train.log, progress.json, stage_status.json, agent_<step>.pt,
+               events.out.tfevents.*, metrics.csv, plots/, videos/}
+        play/{play.log, progress.json, stage_status.json, scenario_manifest.json,
+              trajectory.csv, episodes.csv, segments.csv, recovery.csv,
+              summary.csv, summary.json, plots/, videos/, waves/}
+        review/{codex_analysis.md, claude_analysis.md, codex_critique.md,
+                claude_critique.md, resolution.md}
+        analysis.md, decision.json
+        confirmation/seed_<seed>/
 ```
 
-`experiment.json`에는 평가 조건, seed, 허용 범위, 예산, 소스 및 AISL-RL 버전(작업 트리의 diff 포함), baseline 설정을 저장한다. `proposal.json`은 Claude/Codex의 가설과 reward override를 기록한다. `decision.json`은 scenario별 비교와 채택 여부를 기록한다. `best.json`에는 채택된 trial과 체크포인트 경로를 기록한다. 실험별 디렉터리를 새로 만들어 이전 결과를 보존한다.
+Actual successful trial 수는 stage_status에서 재구성한다. 실패한 play/confirmation 재시도는 기존 stage를 timestamp가 붙은 별도 경로에 보존한다. Review file 및 decision을 검사하기 전에는 다음 train을 시작할 수 없다. Code는 소유한 stage를 file lock으로 직렬화하고 동일 경로 중복 실행을 막는다.
 
 ## Code
 
-아래는 최초 구현 단계의 변경 코드안이다. 각 라인 번호는 현재 checkout 기준이며, 소스 코드는 아직 수정하지 않았다.
+아래는 적용된 source의 핵심 코드이다. 각 링크의 실제 파일에는 전체 구현과 함수별 영어 설명이 있다.
 
-### 1. `src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py:18` — 평가용 데이터 수집 설정
+
+### G1 config
+
+[src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py:13](src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py#L13)
+
+ARL을 사용하는 경우에만 pre-reset metric 수집을 켠다.
 
 ```python
-    collect_metrics: bool = False  # Collect physical metrics during evaluation.
+
+# Training Environment
+@configclass
+class G1GaitEnvCfg(G1BaseEnvCfg):
+    ## ==================== Environment parameters ==================== ##
+    episode_length_s = 10.0
+    sim_dt = 1/200
+    decimation = 4
+    observation_history_length: int = 5  # Number of policy observations, including the current step.
+    state_history_length: int = 5  # Number of critic states, including the current step.
 ```
 
-### 2. `src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py:28,458` — 리셋 전 물리 데이터 수집
 
-`__init__()`의 `super().__init__()` 다음에 평가 전용 좌우 발 인덱스를 추가한다. 관절/센서의 순서가 일치하는지 이름을 통해 보장한다.
+### G1 train/play 공통 metric
 
-```python
-        if cfg.collect_metrics:
-            feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
-            self.metric_foot_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
-            self.metric_contact_ids, _ = self.contact_sensors.find_bodies(feet, preserve_order=True)
-```
+[src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py:470](src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py#L470)
 
-`_get_dones()`의 `return died, time_out` 직전에 아래를 추가한다. AISL-RL `src/lib/env/env.py:451–458`에서 `_get_dones()` 이후 reward를 계산하고 자동 리셋하기 때문에, 이 지점에서 마지막 물리 상태를 저장한다. `prev_actions`도 아직 이전 값을 보존한다.
+종료 상태와 접촉, raw command, 속도, 자세, 동작 및 effort를 reset 이전 상태에서 clone한다. 기존 reward 수식은 유지하며 raw height/termination 항목을 기록한다.
 
 ```python
-        if self.cfg.collect_metrics:
-            self._collect_metrics(died, time_out)
-```
-
-`_get_dones()`와 `_reset_idx()` 사이에 다음 메서드를 추가한다.
-
-```python
-    def _collect_metrics(self, terminated, timeout):
+    def _collect_arl_metrics(self, terminated, timeout):
+        """Capture pre-reset physical metrics and terminal flags for train and play."""
         sensor = self.contact_sensors
-        cols = self.metric_contact_ids
-        contact = sensor.data.current_contact_time[:, cols] > 0
-        last_air = sensor.data.last_air_time[:, cols]
-        touchdown = sensor.compute_first_contact(
-            self.step_dt, abs_tol=0.5 * self.physics_dt
-        )[:, cols] & (last_air > 0)
-        air = sensor.data.current_air_time[:, cols]
-        stance = sensor.data.current_contact_time[:, cols]
-        if self.cfg.num_agents > 1:
-            delta = torch.cat([self.actions[k] - self.prev_actions[k]
-                               for k in self.cfg.possible_agents], dim=-1)
-        else:
-            delta = self.actions - self.prev_actions
-
-        # Store the terminal sample before the environment resets.
+        cols = self.arl_contact_ids
+        data = sensor.data
+        stance = data.current_contact_time[:, cols]
+        air = data.current_air_time[:, cols]
+        last_air = data.last_air_time[:, cols]
+        last_stance = data.last_contact_time[:, cols]
+        tol = 0.5 * self.physics_dt
+        touchdown = sensor.compute_first_contact(self.step_dt, abs_tol=tol)[:, cols] & (last_air > 0)
+        liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tol)[:, cols] & (last_stance > 0)
+        arm_delta = self.actions["arm"] - self.prev_actions["arm"]
+        leg_delta = self.actions["leg"] - self.prev_actions["leg"]
         values = {
-            "velocity_error_sq": (self.vel_yaw[:, :2] - self.command_inputs_yaw[:, :2]).square().sum(-1),
-            "heading_error_sq": wrap_to_pi(self.command_heading - self.root_heading).square().squeeze(-1),
-            "tilt_sq": torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1)).square(),
-            "contact": contact,
+            "command_world_xy": self.command_inputs_w[:, :2],
+            "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
+            "command_xy": self.command_inputs_yaw[:, :2],
+            "velocity_xy": self.vel_yaw[:, :2],
+            "heading_rad": wrap_to_pi(self.command_heading - self.root_heading).squeeze(-1),
+            "tilt_rad": torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1)),
+            "root_height_m": self.root_pos_w[:, 2],
+            "root_pos_w": self.root_pos_w,
+            "contact": stance > 0,
             "touchdown": touchdown,
-            "last_air_time_s": last_air,
-            "single_support_elapsed_s": torch.minimum(stance, air.flip((1,))).amax(dim=1),
-            "ankle_speed": self._robot.data.body_link_lin_vel_w[:, self.metric_foot_ids, :2].norm(dim=-1),
-            "action_delta_sq": delta.square().mean(dim=-1),
-            "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(dim=-1),
+            "liftoff": liftoff,
+            "last_air_s": last_air,
+            "last_stance_s": last_stance,
+            "single_support_s": torch.minimum(stance, air.flip((1,))).amax(dim=1),
+            "ankle_speed_mps": self._robot.data.body_link_lin_vel_w[:, self.arl_foot_ids, :2].norm(dim=-1),
+            "arm_action_rate_sq": arm_delta.square().mean(-1) / self.step_dt ** 2,
+            "leg_action_rate_sq": leg_delta.square().mean(-1) / self.step_dt ** 2,
+            "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(-1),
             "speed_mps": self.root_lin_vel_w[:, :2].norm(dim=-1),
             "terminated": terminated,
             "timeout": timeout,
         }
-        self.extras["metrics"] = {key: value.detach().clone() for key, value in values.items()}
+        self.extras["arl_metrics"] = {key: value.detach().clone()
+                                      for key, value in values.items()}
 ```
 
-### 3. `src/nominal_policy/main/play.py:20,95,253` — 유한한 checkpoint 평가 모드
 
-`evaluate.py`라는 별도 agent loader를 만들 필요가 없다. 기존 `play.py`의 checkpoint/model 초기화 경로를 재사용한다. CLI parser에 추가한다.
+### Train weight 적용
 
-```python
-parser.add_argument("--eval-output", type=str, default=None)
-parser.add_argument("--eval-command", type=float, nargs=2, default=None)
-parser.add_argument("--eval-push", action="store_true")
-```
+[src/nominal_policy/main/train.py:97](src/nominal_policy/main/train.py#L97)
 
-`gym.make()` 전에 추가한다. 기본 play 실행과 평가 모드를 분리하고 scenario의 명령이 도중에 바뀌지 않도록 한다.
+기존 w_* field의 값만 JSON으로 받아 적용한다. 목표 step 및 전체 weight snapshot을 저장한다.
 
 ```python
-    if args_cli.eval_output:
-        if args_cli.task != "G1-gait" or args_cli.checkpoint is None or args_cli.seed is None:
-            raise ValueError("Evaluation requires G1-gait, checkpoint and seed.")
-        if args_cli.eval_command is None:
-            raise ValueError("Evaluation requires a fixed command.")
-        vx, vy = args_cli.eval_command
-        env_cfg.collect_metrics = True
-        env_cfg.commands.ranges.lin_vel_x = (vx, vx)
-        env_cfg.commands.ranges.lin_vel_y = (vy, vy)
-        env_cfg.commands.ranges.ang_vel_z = (0.0, 0.0)
-        env_cfg.commands.resampling_time_range = (2 * env_cfg.episode_length_s,) * 2
-        env_cfg.plotter = None
-        env_cfg.viz_data = None
-        if not args_cli.eval_push:
-            env_cfg.events.push_robot = None
-```
 
-기존 plotter 초기화 직전(`:253`)에 다음 분기를 추가한다. 평가가 완료되면 기존의 무한 play loop에서 분리해 종료한다.
-
-```python
-    if args_cli.eval_output:
-        from nominal_policy.reward_shaping.metrics import evaluate_checkpoint
-
-        try:
-            evaluate_checkpoint(agent, env, args_cli.eval_output, simulation_app)
-        finally:
-            env.close()
-        return
-```
-
-### 4. `src/nominal_policy/reward_shaping/metrics.py` — 새 파일
-
-첫 에피소드가 끝난 환경의 이후 데이터는 집계에서 제외한다. 환경별 Python 반복은 rollout 완료 후 CPU에서만 사용한다. TensorBoard 평균과 별개로 실제 episode별 데이터를 저장한다.
-
-```python
-import json
-from pathlib import Path
-
-import numpy as np
-import torch
-
-
-def summarize_episode(data, dt):
-    contact = data["contact"].astype(bool)
-    touchdown = data["touchdown"].astype(bool)
-    duration = len(contact) * dt
-    support = contact.sum(axis=1)
-    events = touchdown[touchdown.any(axis=1)]
-    sides = np.where(events.sum(axis=1) == 1, events.argmax(axis=1), -1)
-    valid_pairs = (sides[1:] >= 0) & (sides[:-1] >= 0) if len(sides) else []
-    alternations = ((sides[1:] != sides[:-1]) & valid_pairs).sum() if len(sides) > 1 else 0
-    distance = data["speed_mps"].sum() * dt
-    support_times = data["single_support_elapsed_s"][support == 1]
-    ankle_speed = data["ankle_speed"][contact]
-
-    def mean(values):
-        return float(values.mean()) if len(values) else None
-
-    def rms(squared_values):
-        return float(np.sqrt(squared_values.mean())) if len(squared_values) else None
-
-    row = {
-        "failed": int(data["terminated"][-1]),
-        "survival_s": duration,
-        "velocity_rmse_mps": rms(data["velocity_error_sq"]),
-        "heading_rmse_rad": rms(data["heading_error_sq"]),
-        "tilt_rms_rad": rms(data["tilt_sq"]),
-        "single_support_ratio": float((support == 1).mean()),
-        "single_support_elapsed_p95_s": float(np.percentile(support_times, 95)) if len(support_times) else None,
-        "double_flight_ratio": float((support == 0).mean()),
-        "alternation_ratio": float(alternations / (len(sides) - 1)) if len(sides) > 1 else None,
-        "stance_ankle_speed_rms_mps": rms(ankle_speed ** 2),
-        "action_rate_rms_per_s": rms(data["action_delta_sq"][1:] / dt ** 2),
-        "work_per_distance_jpm": float(data["power_w"].sum() * dt / distance) if distance > 0.01 else None,
-    }
-    for foot, name in enumerate(("left", "right")):
-        swings = data["last_air_time_s"][:, foot][touchdown[:, foot]]
-        row[f"{name}_touchdowns"] = len(swings)
-        row[f"{name}_touchdown_hz"] = len(swings) / duration
-        row[f"{name}_swing_s"] = mean(swings)
-    return row
-
-
-def evaluate_checkpoint(agent, env, output, simulation_app):
-    agent.set_running_mode("eval")
-    obs, _, infos = env.reset()
-    dt = env._unwrapped.step_dt
-    horizon = env._unwrapped.max_episode_length
-    frames = []
-    with torch.no_grad():
-        for step in range(horizon):
-            if not simulation_app.is_running():
-                raise RuntimeError("Evaluation stopped before completion.")
-            actions, _, _ = agent.act(obs, infos, timestep=step, deterministic=True)
-            obs, _, _, _, _, infos = env.step(actions)
-            frames.append(infos["metrics"])
-
-    data = {key: torch.stack([frame[key] for frame in frames]).cpu().numpy()
-            for key in frames[0]}
-    done = data["terminated"] | data["timeout"]
-    if not done.any(axis=0).all():
-        raise RuntimeError("Some first episodes did not finish.")
-    episodes = [summarize_episode({key: value[:end + 1, i] for key, value in data.items()}, dt)
-                for i, end in enumerate(done.argmax(axis=0))]
-    summary = {}
-    for key in episodes[0]:
-        values = [row[key] for row in episodes if row[key] is not None]
-        if any(not np.isfinite(value) for value in values):
-            raise RuntimeError(f"Non-finite evaluation metric: {key}")
-        summary[key] = {"mean": float(np.mean(values)) if values else None,
-                        "p95": float(np.percentile(values, 95)) if values else None,
-                        "count": len(values)}
-    path = Path(output)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps({"episodes": episodes, "summary": summary},
-                               indent=2, allow_nan=False))
-    temp.replace(path)
-```
-
-`summary.failed.mean`이 failure rate다. `single_support_elapsed_p95_s`는 제어 스텝에서 관측한 연속 지지 시간의 p95다. 완성된 단일 지지 구간의 시간 분포는 접촉 전환 검증 후 추가한다. `action_rate`는 초기 action transition을 제외한다. 필요하면 위 평가 결과로 phase plotter와 동일한 추가 그래프를 생성할 수 있다.
-
-### 5. `src/nominal_policy/main/train.py:31,86,95,130,272,431,464` — 재현 가능한 실험 인터페이스
-
-기존 train entry point를 유지하며 `--reward-config`, `--train-steps`, `--output-dir`을 추가한다. 새로운 reward-config 파일은 승인된 key/range의 설정값만 포함하고, 파라미터 변경이 소스 코드에 누적되지 않게 한다.
-
-```python
-parser.add_argument("--reward-config", type=str, default=None)
-parser.add_argument("--train-steps", type=int, default=None)
-parser.add_argument("--output-dir", type=str, default=None)
-```
-
-`main()`의 cfg를 로드한 직후(`:86`)에 다음을 추가한다. `json`, `math`, `Path` import를 파일 상단에 추가한다. 아래 범위는 초기 실험 예시이며 사용자가 승인한 범위로 확정한다.
-
-```python
-    if args_cli.reward_config:
-        if args_cli.task != "G1-gait":
-            raise ValueError("Reward overrides are currently defined for G1-gait.")
-        bounds = {
-            "w_single_contact": (0.0, 8.0), "w_feet_air_time": (0.0, 8.0),
-            "single_contact_window": (0.1, 0.5), "air_time_threshold": (0.1, 0.6),
-            "w_action_rate": (0.0, 0.2), "w_track_lin_vel": (2.5, 10.0),
-        }
-        overrides = json.loads(Path(args_cli.reward_config).read_text())
-        for key, value in overrides.items():
-            if key not in bounds or type(value) not in (int, float) or not math.isfinite(value):
-                raise ValueError(f"Invalid reward override: {key}")
-            if not bounds[key][0] <= value <= bounds[key][1]:
-                raise ValueError(f"Reward override out of range: {key}")
+    if args_cli.arl_weights is not None:
+        if args_cli.task != "G1-gait" or algorithm != "mappo" or model != "shared":
+            raise ValueError("ARL currently supports G1-gait MAPPO Shared.")
+        weights = json.loads(Path(args_cli.arl_weights).read_text())
+        if not isinstance(weights, dict):
+            raise ValueError("Reward weights must be a JSON object.")
+        for key, value in weights.items():
+            if not key.startswith("w_") or not hasattr(env_cfg, key):
+                raise ValueError(f"Unknown reward weight: {key}")
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid reward weight: {key}")
             setattr(env_cfg, key, float(value))
+        env_cfg.collect_arl_metrics = True
     if args_cli.train_steps is not None:
-        if args_cli.train_steps <= 0 or args_cli.train_steps % cfg["agent"]["rollouts"]:
-            raise ValueError("Train steps must be a positive multiple of rollout length.")
-        cfg["train"]["timesteps"] = args_cli.train_steps
-```
+        steps = args_cli.train_steps
+        if steps <= 0 or steps % cfg["agent"]["rollouts"]:
+            raise ValueError("Train steps must be a positive multiple of rollouts.")
+        cfg["train"]["timesteps"] = steps
 
-`log_dir`을 정한 뒤(`:95`), 실행 경로를 명시하고 기존 실행 결과와 충돌하지 않게 한다.
-
-```python
-    if args_cli.output_dir:
+    # specify directory for logging experiments (load checkpoint)
+    log_root_path = os.path.join("logs", cfg["agent"]["experiment"]["directory"])
+    log_root_path = os.path.abspath(log_root_path)
+    log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + f"_{algorithm}"
+    print(f"[INFO] Loading experiment from directory: {log_root_path}")
+    print(f"[INFO] Exact experiment name requested from command line: {log_dir}")
+    if cfg["agent"]["experiment"]["experiment_name"]:
+        log_dir += f"_{cfg['agent']['experiment']['experiment_name']}"
+    log_dir = os.path.join(log_root_path, log_dir)
+    if args_cli.output_dir is not None:
         log_dir = os.path.abspath(args_cli.output_dir)
-        os.makedirs(log_dir, exist_ok=False)
-        reward_keys = [name for name in dir(env_cfg) if name.startswith("w_")]
-        reward_keys += ["single_contact_window", "air_time_threshold"]
-        params = {name: getattr(env_cfg, name) for name in reward_keys if hasattr(env_cfg, name)}
-        Path(log_dir, "reward_config.json").write_text(json.dumps(params, indent=2))
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+    if args_cli.arl_weights is not None:
+        actual_weights = {name: getattr(env_cfg, name) for name in dir(env_cfg)
+                          if name.startswith("w_")}
+        Path(log_dir, "weights.json").write_text(json.dumps(actual_weights, indent=2))
+        publish_progress(log_dir, "initializing", step=0, total_steps=cfg["train"]["timesteps"])
+        if args_cli.video:
+            env_cfg.viewer = ViewerCfg(origin_type="asset_root", asset_name="robot",
+                                       env_index=0, eye=(0.0, 3.0, 0.5),
+                                       lookat=(0.0, 0.0, 0.0))
 ```
 
-짧은 smoke test에서도 interval이 0이 되지 않도록 기존 `:130–133`을 교체한다.
+
+### Train 종료와 cleanup
+
+[src/nominal_policy/main/train.py:575](src/nominal_policy/main/train.py#L575)
+
+Rollout boundary의 stop 감지, writer/video 종료, 실패/중단 marker 및 정확한 완료 step 검증을 적용한다.
 
 ```python
-    write_interval = cfg["agent"]["experiment"]["write_interval"]
-    checkpoint_interval = cfg["agent"]["experiment"]["checkpoint_interval"]
-    if write_interval == "auto":
-        write_interval = max(1, cfg["train"]["timesteps"] // 100)
-    if checkpoint_interval == "auto":
-        checkpoint_interval = max(1, cfg["train"]["timesteps"] // 5)
+            states = next_states
+            infos = next_infos
+            if arl and timestep % buffer.buffer_size == 0 and stop_requested():
+                raise InterruptedError("ARL stop requested.")
+
+    except (InterruptedError, KeyboardInterrupt):
+        if arl:
+            publish_progress(log_dir, "stopped", step=timestep, total_steps=target,
+                             elapsed_s=time.monotonic() - started)
+        raise
+    except Exception as error:
+        if arl:
+            publish_progress(log_dir, "failed", step=timestep, total_steps=target,
+                             error=repr(error), elapsed_s=time.monotonic() - started)
+        raise
+    finally:
+        writer.flush()
+        writer.close()
+        env.close()
+
+    # After the loop and its cleanup have completed.
+    if arl:
+        if timestep != target:
+            raise RuntimeError("Training stopped before the requested timestep.")
+        publish_progress(log_dir, "finished", step=timestep, total_steps=target,
+                         elapsed_s=time.monotonic() - started)
+
+
+if __name__ == "__main__":
+    try:
 ```
 
-`:272`의 loop 종료 조건을 정확한 timestep에 맞춘다.
+
+### 평가 command schedule
+
+[src/nominal_policy/arl/g1_gait.py:121](src/nominal_policy/arl/g1_gait.py#L121)
+
+기존 commander와 history를 사용하고 reset 및 commander update 후 예정 command를 넣는다.
 
 ```python
-    while simulation_app.is_running() and timestep < cfg["train"]["timesteps"]:
+    def _get_observations(self):
+        """Apply the scheduled command before the policy observation history is updated.
+
+        Runs after reset and commander.update() in both reset() and step(), so it overrides
+        any random resample. The next _get_dones() copies the same command into the metrics.
+        """
+        if self.arl_commands is not None:
+            cmd = self.arl_commands[self.arl_env_ids, self._schedule_index()]
+            self.commands.vel_command_w.copy_(cmd)
+            self.commands.is_standing_env.copy_(cmd[:, :2].norm(dim=-1) < 1e-6)
+            self.command_inputs_b.copy_(self.commands.command_b)
+            self.command_inputs_yaw.copy_(self.commands.command_yaw)
+            self.command_inputs_w.copy_(self.commands.command_w)
+            self.command_heading.copy_(self.commands.heading)
+        return super()._get_observations()
 ```
 
-`:432`에서 마지막 스텝의 체크포인트를 반드시 저장하도록 한다.
+
+### Push disturbance 적용
+
+[src/nominal_policy/arl/g1_gait.py:137](src/nominal_policy/arl/g1_gait.py#L137)
+
+Body-frame delta를 world-frame으로 회전하여 실제 root velocity에 더하고 적용 내역을 수집한다.
 
 ```python
-        if timestep % checkpoint_interval == 0 or timestep == cfg["train"]["timesteps"]:
+    def _pre_physics_step(self, actions):
+        """Apply each scheduled body-frame push once, before the decimated physics loop.
+
+        Matches randomizer.push_by_setting_velocity: body-frame delta rotated to world frame.
+        """
+        if self.arl_commands is not None:
+            delta_b = self.arl_pushes[self.arl_env_ids, self._schedule_index()]
+            ids = (self.arl_active & delta_b.ne(0).any(dim=-1)).nonzero().flatten()
+            self.arl_push_delta_w.zero_()
+            if ids.numel():
+                quat = self._robot.data.root_quat_w[ids]
+                delta_w = torch.cat([quat_apply(quat, delta_b[ids, :3]),
+                                     quat_apply(quat, delta_b[ids, 3:])], dim=-1)
+                velocity = self._robot.data.root_vel_w[ids] + delta_w
+                self._robot.write_root_velocity_to_sim(velocity, env_ids=ids)
+                self.arl_push_delta_w[ids] = delta_w
+        super()._pre_physics_step(actions)
 ```
 
-`:367`에서 마지막 스텝 로그도 저장하고 `:465`의 `env.close()` 직전에 writer를 flush/close한다. 시뮬레이터가 도중에 종료되면 성공 종료와 구별한다.
+
+### 4환경 mosaic video
+
+[src/nominal_policy/arl/g1_gait.py:163](src/nominal_policy/arl/g1_gait.py#L163)
+
+동일 physics step의 네 환경을 2×2 영상으로 기록한다. 2회 render로 stale view를 피하며 eval env spacing을 20 m로 설정했다. close에서 asset tracking을 해제한다.
 
 ```python
-        if timestep % write_interval == 0 or timestep == cfg["train"]["timesteps"]:
+    def render(self, recompute=False):
+        """Render a synchronized 2x2 mosaic: env0 top-left, env1 top-right, env2/env3 bottom."""
+        if self.render_mode != "rgb_array" or self.viewport_camera_controller is None:
+            return super().render(recompute)
+        if self.num_envs != 4:
+            raise RuntimeError("Mosaic rendering expects exactly four environments.")
+        controller = self.viewport_camera_controller
+        # Create the RGB annotator before reading any view.
+        if not hasattr(self, "_rgb_annotator"):
+            super().render(recompute=False)
+        frames = []
+        try:
+            for env_id in range(self.num_envs):
+                controller.set_view_env_index(env_id)
+                controller.update_view_to_asset_root(controller.cfg.asset_name or "robot")
+                for _ in range(self.arl_render_passes):
+                    self.sim.render()
+                frames.append(np.array(super().render(recompute=True), copy=True))
+        finally:
+            controller.set_view_env_index(0)
+        return np.concatenate([np.concatenate(frames[:2], axis=1),
+                               np.concatenate(frames[2:], axis=1)], axis=0)
 ```
+
+
+### 독립 Play ARL
+
+[src/nominal_policy/main/play_arl.py:94](src/nominal_policy/main/play_arl.py#L94)
+
+MAPPO checkpoint를 optimizer 없이 deterministic inference로 실행한다. 평가 전용 config와 wave별 seed를 사용하고 첫 episode를 한 번씩 평가한다.
 
 ```python
-    writer.flush()
-    writer.close()
-    env.close()
-    if timestep != cfg["train"]["timesteps"]:
-        raise RuntimeError("Training stopped before the requested timestep.")
+def build_env_cfg(cfg):
+    """Use the training env config, but remove random pushes/yaw and track one robot per view."""
+    env_cfg = parse_env_cfg(args.task, device=args.device, num_envs=args.num_envs)
+    env_cfg.seed = args.seed
+    cfg["agent"]["seed"] = args.seed
+    env_cfg.total_timesteps = cfg["train"]["timesteps"]
+    env_cfg.collect_arl_metrics = True
+    # Separate evaluation robots so camera views do not include neighboring robots.
+    env_cfg.scene.env_spacing = 20.0
+    # Disturbances come only from the scheduled pushes.
+    env_cfg.events.push_robot = None
+    # Fixed initial yaw makes world-frame commands and pushes comparable across candidates.
+    env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
+    # Commands are overwritten every step; a long resampling time just avoids needless resamples.
+    env_cfg.commands.resampling_time_range = (20.0, 20.0)
+    env_cfg.plotter = None
+    env_cfg.viz_data = None
+    # Even tile size keeps the 2x2 mosaic H.264 friendly (960x540).
+    env_cfg.viewer = ViewerCfg(origin_type="asset_root", asset_name="robot",
+                               env_index=0, eye=(0.0, 3.0, 0.7), lookat=(0.0, 0.0, 0.0),
+                               resolution=(480, 270))
+    return env_cfg
 ```
 
-### 6. `src/nominal_policy/reward_shaping/runner.py` — 새 파일
 
-한 trial을 결정된 설정으로 실행하는 함수다. Codex는 이 함수를 호출하고 기존 `AISL-RL/src/lib/utils/tensorboard_utils.py:42`를 사용해 학습 scalar를 읽는다. Agent의 사고와 원인 분석은 Codex/Claude 세션에서 수행한다.
+### Recovery 평가
+
+[src/nominal_policy/arl/metrics.py:240](src/nominal_policy/arl/metrics.py#L240)
+
+실행 여부와 성공 여부를 구분한다. 사용자 feedback으로 recovery criterion을 protocol에서 수정할 수 있다.
 
 ```python
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-
-def run_trial(root, trial_dir, proposal, protocol):
-    root = Path(root).resolve()
-    trial_dir = Path(trial_dir).resolve()
-    trial_dir.mkdir(parents=True, exist_ok=False)
-    proposal_path = trial_dir / "proposal.json"
-    proposal_path.write_text(json.dumps(proposal, indent=2))
-    reward_path = trial_dir / "reward_overrides.json"
-    reward_path.write_text(json.dumps(proposal["overrides"], indent=2))
-    main = root / "src/nominal_policy/main"
-    common = ["--task", "G1-gait", "--algorithm", "MAPPO", "--model", "Shared"]
-    train_dir = trial_dir / "train"
-    steps = protocol["train_steps"]
-
-    def run(args, log):
-        with log.open("w") as stream:
-            subprocess.run([sys.executable, *map(str, args)], cwd=root,
-                           stdout=stream, stderr=subprocess.STDOUT, check=True)
-
-    run([main / "train.py", *common, "--seed", protocol["train_seed"],
-         "--num_envs", protocol["train_envs"], "--train-steps", steps,
-         "--reward-config", reward_path, "--output-dir", train_dir], trial_dir / "train.log")
-    checkpoint = train_dir / f"agent_{steps}.pt"
-    if not checkpoint.is_file():
-        raise RuntimeError(f"Missing checkpoint: {checkpoint}")
-
-    eval_dir = trial_dir / "eval"
-    eval_dir.mkdir()
-    reports = []
-    for scenario in protocol["scenarios"]:
-        for seed in protocol["eval_seeds"]:
-            name = f"{scenario['name']}_{seed}"
-            output = eval_dir / f"{name}.json"
-            args = [main / "play.py", *common, "--checkpoint", checkpoint,
-                    "--seed", seed, "--num_envs", protocol["eval_envs"],
-                    "--eval-output", output, "--eval-command", *scenario["command"]]
-            if scenario["push"]:
-                args.append("--eval-push")
-            run(args, eval_dir / f"{name}.log")
-            reports.append({"scenario": scenario["name"], "seed": seed,
-                            "report": json.loads(output.read_text())})
-    (trial_dir / "results.json").write_text(json.dumps(reports, indent=2, allow_nan=False))
-    return checkpoint, reports
+def summarize_recovery(data, dt, identity, scenario, criteria=None):
+    """Measure transition and push recovery within their planned event windows."""
+    speed_error = np.linalg.norm(data["velocity_xy"] - data["command_xy"], axis=1)
+    criteria = criteria or {"velocity_error_mps": 0.2, "tilt_rad": 0.2, "hold_s": 0.5}
+    good = ((speed_error <= criteria["velocity_error_mps"])
+            & (data["tilt_rad"] <= criteria["tilt_rad"]))
+    hold = max(1, round(criteria["hold_s"] / dt))
+    planned = [("transition", round(t / dt)) for t, _, _ in scenario["commands"][1:]]
+    planned.extend(("push", round(t / dt)) for t, _ in scenario["pushes"])
+    planned.sort(key=lambda event: event[1])
+    rows = []
+    for i, (kind, start) in enumerate(planned):
+        later = [step for _, step in planned[i + 1:] if step > start]
+        end = min(len(good), min(later) if later else len(good))
+        executed = start < len(good)
+        if kind == "push" and executed:
+            executed = bool(np.any(data["push_delta_w"][start]))
+        success = False
+        recovery = None
+        peak_error = peak_tilt = None
+        if executed and end > start:
+            window = good[start:end]
+            if len(window) >= hold:
+                matches = np.flatnonzero(np.convolve(
+                    window.astype(int), np.ones(hold, dtype=int), mode="valid") == hold)
+                if len(matches):
+                    success = True
+                    recovery = float((matches[0] + hold) * dt)
+            peak_error = float(speed_error[start:end].max())
+            peak_tilt = float(data["tilt_rad"][start:end].max())
+        rows.append({**identity, "event": kind, "event_s": start * dt,
+                     "executed": executed, "recovered": success if executed else None,
+                     "planned_success": success,
+                     "recovery_s": recovery, "peak_error_mps": peak_error,
+                     "peak_tilt_rad": peak_tilt})
+    return rows
 ```
 
-Runner가 개별 trial 실행을 담당하면 Codex는 다음 반복을 수행한다. 모든 trial의 종료 상태, 전체 GPU/시간 예산, 동일 protocol 여부 및 후보 채택 조건을 확인한다. `results.json`이 완성된 trial만 분석 대상으로 사용한다. 자동 최적화 단계에서 사용하는 예산/재시작 상태 관리 및 `best.json` 갱신은 평가 모듈을 검증한 후 확정한다.
 
-실험 가설 파일 예시 (`proposal.json`). 아래 설정은 데이터 구조 설명을 위한 예시이다.
+### CSV 및 metric 재집계
 
-```json
-{
-  "hypothesis": "Reduce prolonged single-foot support and improve alternating touchdown.",
-  "target_metric": "alternation_ratio",
-  "overrides": {"w_single_contact": 3.0}
-}
+[src/nominal_policy/arl/metrics.py:278](src/nominal_policy/arl/metrics.py#L278)
+
+조건부 recovery의 분모는 실행된 이벤트 수이며 미실행 이벤트의 conditional 값은 null이다. 계획 성공률, 실행률, n_planned/n_executed를 함께 집계한다. 나머지 함수는 trajectory, episode, segment 및 plot을 생성한다.
+
+```python
+def write_play_summary(output):
+    """Combine completed wave tables and aggregate scenario-specific metrics."""
+    parts = {}
+    for name in ("trajectory", "episodes", "segments", "recovery"):
+        files = sorted(output.glob(f"waves/*/{name}.csv"))
+        if files:
+            parts[name] = pd.concat([pd.read_csv(file) for file in files], ignore_index=True)
+            if name == "recovery":
+                for column in ("executed", "recovered"):
+                    parts[name][column] = parts[name][column].astype("boolean")
+                # Keep planned-event success and conditional recovery denominators distinct.
+                parts[name]["recovered"] = parts[name]["recovered"].where(parts[name]["executed"])
+                parts[name]["planned_success"] = parts[name]["recovered"].fillna(False)
+            parts[name].to_csv(output / f"{name}.csv", index=False)
+
+    rows = []
+    for table, keys in (
+        ("episodes", ["scenario"]),
+        ("segments", ["scenario", "mode"]),
+        ("recovery", ["scenario", "event"]),
+    ):
+        frame = parts.get(table)
+        if frame is None or frame.empty:
+            continue
+        for group, part in frame.groupby(keys, sort=True):
+            identity = dict(zip(keys, group if isinstance(group, tuple) else (group,)))
+            excluded = {"env_id", "wave_id", "seed", "start_s", "end_s", "event_s",
+                        "command_vx", "command_vy"}
+            columns = part.select_dtypes(include=["number", "bool"]).columns
+            for metric in columns:
+                if metric in excluded:
+                    continue
+                values = part[metric].dropna().to_numpy(dtype=float)
+                event_counts = ({"n_planned": len(part), "n_executed": int(part["executed"].sum())}
+                                if table == "recovery" else {})
+                metric_name = {"executed": "event_execution_rate",
+                               "planned_success": "planned_success_rate",
+                               "recovered": "conditional_recovery_rate"}.get(metric, metric)
+                rows.append({"table": table, **identity, **event_counts, "metric": metric_name,
+                             "mean": float(values.mean()) if len(values) else None,
+                             "p95": float(np.percentile(values, 95)) if len(values) else None,
+                             "count": len(values)})
+    df = pd.DataFrame(rows)
+    df.to_csv(output / "summary.csv", index=False)
+    (output / "summary.json").write_text(df.to_json(orient="records", indent=2))
 ```
 
-### 7. 검증 및 구현 순서
 
-1. Codex는 평가기와 train CLI의 설계를 확정하고, Claude Code에는 평가 지표 데이터 경로 및 계산 정의 분석을 요청한다. `consult.md` 승인 후 별도 파일의 평가기 작성 등 제한된 작업을 맡긴다. 현재 source 변경은 승인 대기 상태다.
-2. 설치된 Isaac Lab 및 AISL-RL import 확인, syntax check, synthetic contact sequence와 조기 종료 episode 집계 확인.
-3. 기존 checkpoint를 이용하여 2–8개 환경에서 동일 seed의 평가를 두 번 실행한다. 리셋 직전 데이터, 좌우 발 순서, 단위, 유효 event 수 및 JSON 값을 검증한다.
-4. 승인받은 소규모 train budget으로 정확한 최종 checkpoint 저장과 TensorBoard 종료 로그를 확인한다.
-5. Baseline 평가 결과를 함께 검토하여 metric 목표, 허용 오차와 GPU 예산을 확정한 뒤 자동 반복 실험을 시작한다.
+### Train artifact export
 
-이 문서는 설계 및 제안 코드를 담고 있다. 실제 simulator 실행, 학습 및 지표 계산 검증은 아직 수행하지 않았다.
+[src/nominal_policy/arl/artifacts.py:10](src/nominal_policy/arl/artifacts.py#L10)
+
+기존 AISL-RL TensorBoard utility를 재사용하여 CSV와 plot을 생성하고 verify_videos에서 ffprobe로 실제 mp4를 검증한다.
+
+```python
+def export_train_metrics(root, train_dir):
+    """Convert the recorded TensorBoard scalars into CSV and grouped plots."""
+    train_dir = Path(train_dir)
+    script = Path(root) / "AISL-RL/src/lib/utils/tensorboard_utils.py"
+    spec = importlib.util.spec_from_file_location("arl_tensorboard_utils", script)
+    utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(utils)
+    files = utils.find_event_files(train_dir)
+    if not files:
+        raise RuntimeError("Training exported no TensorBoard events.")
+    df = utils.read_scalars_from_event_files(files, only_common_tags=False)
+    if df.empty:
+        raise RuntimeError("Training exported no scalar metrics.")
+    df.to_csv(train_dir / "metrics.csv", index=False)
+    utils.plot_prefix_statistics(
+        {"train": files}, train_dir / "plots",
+        prefixes=["Episode", "Reward", "Task Reward", "Task Penalty",
+                  "Diagnostics", "Weighted", "Optimization", "Physical"],
+        only_common_tags=False, show=False,
+    )
+```
+
+
+### Atomic progress 및 상태 파일
+
+[src/nominal_policy/arl/progress.py:7](src/nominal_policy/arl/progress.py#L7)
+
+JSON을 atomic replace하여 monitoring 중 부분 파일 읽기를 방지한다. publish_progress와 stop_requested가 simulator 및 supervisor에서 공유된다.
+
+```python
+def write_json(path, data):
+    """Publish a complete JSON snapshot atomically on the same filesystem."""
+    path = Path(path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, indent=2, allow_nan=False))
+    os.replace(temporary, path)
+```
+
+
+### 학습/평가 subprocess supervision
+
+[src/nominal_policy/arl/runner.py:37](src/nominal_policy/arl/runner.py#L37)
+
+Child PID, exit code, timed heartbeat, timeout, stop을 감시한다. train_trial과 play_trial에서 실제 artifact까지 검증한다.
+
+```python
+def run_command(root, script, arguments, directory, stop_file, timeout, status):
+    """Supervise a simulator child and return only after confirmed process exit."""
+    if timeout <= 0:
+        raise TimeoutError("ARL time budget exhausted.")
+    if stop_file.exists():
+        raise InterruptedError("ARL stop requested before launch.")
+    command = [sys.executable, "-u", str(root / script), *map(str, arguments)]
+    sentinel = directory / "STOP_CHILD"
+    env = {**os.environ, "ARL_STOP_FILE": str(sentinel)}
+    started = time.monotonic()
+    status_path = directory / "stage_status.json"
+    log = directory / f"{status['stage']}.log"
+    status.update(command=command, log=str(log), state="starting")
+    write_json(status_path, status)
+    with log.open("x") as stream:
+        process = subprocess.Popen(command, cwd=root, env=env, stdout=stream,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        status.update(child_pid=process.pid, state="running")
+        write_json(status_path, status)
+        last_report = 0.0
+        try:
+            while process.poll() is None:
+                elapsed = time.monotonic() - started
+                if stop_file.exists():
+                    status.update(state="stopping", reason="user_interrupt")
+                    write_json(status_path, status)
+                    status["exit_code"] = stop_child(process, sentinel)
+                    raise InterruptedError("ARL stop requested.")
+                if elapsed >= timeout:
+                    status.update(state="stopping", reason="time_budget")
+                    write_json(status_path, status)
+                    status["exit_code"] = stop_child(process, sentinel)
+                    raise TimeoutError("ARL stage time budget exhausted.")
+                if elapsed - last_report >= 30:
+                    progress = read_json(directory / "progress.json")
+                    age = time.time() - progress.get("updated_at", status["started_at"])
+                    status.update(elapsed_s=elapsed, progress=progress, heartbeat_age_s=age,
+                                  health="stale" if age > 600 else "active")
+                    write_json(status_path, status)
+                    print(f"{status['stage']}: {progress.get('state', 'initializing')} "
+                          f"step={progress.get('step')} wave={progress.get('wave')} "
+                          f"heartbeat_age_s={age:.0f}", flush=True)
+                    last_report = elapsed
+                time.sleep(1)
+            status["exit_code"] = process.returncode
+            status["progress"] = read_json(directory / "progress.json")
+            if (stop_file.exists() and status["progress"].get("state") != "finished"
+                    or process.returncode in {-signal.SIGINT, 130}):
+                raise InterruptedError("ARL stop requested.")
+            if process.returncode != 0:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        finally:
+            # Avoid leaving a GPU process behind after a supervisor exception.
+            if process.poll() is None:
+                status["exit_code"] = stop_child(process, sentinel)
+            status["elapsed_s"] = time.monotonic() - started
+```
+
+
+### Stage lock 및 재시도
+
+[src/nominal_policy/arl/runner.py:179](src/nominal_policy/arl/runner.py#L179)
+
+동시에 하나의 stage만 실행한다. 중단/실패한 evaluation은 별도 attempt로 보관한다. n회 train 도달 이후에는 예정된 confirmation만 허용한다.
+
+```python
+def run_stage(root, experiment, trial, stage, timeout, seed=None):
+    """Serialize stage execution and reject launches after a stop or exhausted budget."""
+    with (experiment / ".stage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = experiment_status(experiment)
+        if state["state"] in {"awaiting_debugging", "awaiting_user_feedback", "running"}:
+            raise RuntimeError(f"ARL stage blocked: {state['state']}")
+        if stage == "train" and state["state"] != "ready":
+            raise RuntimeError("Finish the previous evaluation and review before training.")
+        if stage == "confirm":
+            if {"trial": trial.name, "seed": seed} not in state["pending_confirmations"]:
+                raise RuntimeError("Confirmation is not pending for this checkpoint and seed.")
+            directory = trial / "confirmation" / f"seed_{seed}"
+            directory.parent.mkdir(exist_ok=True)
+        else:
+            directory = trial / stage
+        if stage != "train" and directory.exists():
+            previous = read_json(directory / "stage_status.json")
+            if previous.get("state") in {"failed", "interrupted"}:
+                directory.rename(directory.with_name(f"{directory.name}_attempt_{time.time_ns()}"))
+        _run_stage(root, experiment, trial, stage, timeout, directory, seed)
+```
+
+
+### 성공 횟수와 연속 학습 오류
+
+[src/nominal_policy/arl/experiment.py:61](src/nominal_policy/arl/experiment.py#L61)
+
+성공 train만 n에 포함한다. 실패 시 연속 오류 횟수를 올리며 성공 또는 중단으로 초기화한다. 연속 2회 오류에 대한 await 상태를 결정한다.
+
+```python
+def experiment_status(experiment):
+    """Reconstruct successful training count and consecutive errors from durable records."""
+    protocol = read_json(experiment / "protocol.json")
+    records = attempts(experiment)
+    successes = sum(train.get("state") == "succeeded" for _, train, _ in records)
+    acknowledged = read_json(experiment / "resume.json").get("after_trial", "")
+    errors = 0
+    for trial, train, _ in records:
+        if trial.name <= acknowledged:
+            continue
+        state = train.get("state")
+        if state == "failed":
+            errors += 1
+        elif state in {"succeeded", "interrupted"}:
+            errors = 0
+    active = next(((trial.name, stage["stage"]) for trial, train, play in records
+                   for stage in (train, play, *(info for _, info in confirmations(trial)))
+                   if stage.get("state") in ACTIVE), None)
+    pending = [trial.name for trial, train, play in records
+               if train.get("state") == "succeeded"
+               and (play.get("state") != "succeeded" or not reviewed(trial))]
+    limit = protocol.get("n", 6)
+    best = selected_best(experiment, records)
+    pending_confirmations = []
+    if successes >= limit and not pending and best is not None:
+        baseline = next(trial.name for trial, train, _ in records if train.get("state") == "succeeded")
+        for trial_name in dict.fromkeys((baseline, best["trial"])):
+            for seed in protocol.get("confirmation_seeds", []):
+                path = experiment / trial_name / "confirmation" / f"seed_{seed}" / "stage_status.json"
+                if read_json(path).get("state") != "succeeded":
+                    pending_confirmations.append({"trial": trial_name, "seed": seed})
+    if errors >= 2 or (experiment / "DEBUG_STOP").exists():
+        state = "awaiting_debugging"
+    elif (experiment / "STOP").exists():
+        state = "awaiting_user_feedback"
+    elif active:
+        state = "running"
+    elif pending:
+        state = "awaiting_evaluation_or_review"
+    elif successes >= limit and best is None:
+        state = "awaiting_best_selection"
+    elif pending_confirmations:
+        state = "awaiting_confirmation"
+    elif successes >= limit:
+        state = "awaiting_user_feedback"
+    else:
+        state = "ready"
+    return {
+        "state": state, "successful_trainings": successes, "n": limit,
+        "attempted_trainings": sum(bool(train) for _, train, _ in records),
+        "consecutive_train_errors": errors, "active": active,
+        "pending_trials": pending, "protocol_version": protocol.get("version"),
+        "pending_confirmations": pending_confirmations,
+        "updated_at": time.time(),
+    }
+```
+
+
+### 디버깅 중단 및 보고서
+
+[src/nominal_policy/arl/experiment.py:257](src/nominal_policy/arl/experiment.py#L257)
+
+연속 오류 시 write_debug_consult에서 기존 consult.md를 새로 작성하고 DEBUG_STOP을 기록한다. 원인 로그, 종료 코드, 진행 상태와 재현 command를 남긴 뒤 Codex가 구체적 fix와 검증 계획을 제안하고 사용자와 확인한다. 일반적으로 comparison과 REPORT를 계속 갱신한다.
+
+```python
+def refresh(root, experiment):
+    """Update the experiment report and stop immediately on the second train error."""
+    status = experiment_status(experiment)
+    records = attempts(experiment)
+    if status["consecutive_train_errors"] >= 2 and not (experiment / "DEBUG_STOP").exists():
+        write_debug_consult(root, experiment, records)
+    best = write_comparison(experiment, records)
+    status["best_trial"] = best["trial"] if best else None
+    write_json(experiment / "status.json", status)
+    write_report(experiment, status, records, best)
+    return status
+```
+
+
+### User feedback 및 version 변경
+
+[src/nominal_policy/arl/experiment.py:321](src/nominal_policy/arl/experiment.py#L321)
+
+현재 실행 중인 stage가 종료된 후 새 protocol version 및 feedback을 보존한다. resume은 사용자 지시에 따라 STOP/DEBUG_STOP을 기록 이력으로 이동하고 재개한다.
+
+```python
+def revise_protocol(root, experiment, protocol, feedback):
+    """Version user-approved changes while retaining the original experiment evidence."""
+    if experiment_status(experiment)["active"]:
+        raise RuntimeError("Stop the active stage before revising the protocol.")
+    previous = read_json(experiment / "protocol.json")
+    protocol = {**previous, **protocol, "version": previous["version"] + 1}
+    if type(protocol["n"]) is not int or protocol["n"] <= 0:
+        raise ValueError("n must be a positive integer.")
+    write_json(experiment / "protocols" / f"protocol_v{protocol['version']:03d}.json", protocol)
+    write_json(experiment / "protocol.json", protocol)
+    with (experiment / "feedback.md").open("a") as stream:
+        stream.write(f"\n## Protocol v{protocol['version']} — {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                     f"{feedback}\n")
+    return refresh(root, experiment)
+```
+
+
+### 명령 실행
+
+실제 ARL 시작 시 Isaac Lab interpreter로 다음 명령을 사용한다. 첫 proposal은 `{"weights": {}, "hypothesis": "baseline"}`이며 이후에는 Codex/Claude review에 근거한 기존 weight 후보를 제시한다. 실행 경로는 unique experiment directory로 지정한다.
+
+```bash
+python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" init     --protocol src/nominal_policy/envs/G1/G1_gait/cfg/arl_protocol.json --n 6
+python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" new-trial     --proposal "$ARL_PROPOSAL"
+python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage train --timeout "$ARL_TIMEOUT"
+python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage play --timeout "$ARL_TIMEOUT"
+python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" refresh
+```
+
+Review 완료 후 decision.json에 best_trial과 다음 weight proposal을 작성한다. n에 도달하면 status.json의 pending_confirmations에 제시된 trial 및 seed를 평가한다.
+
+```bash
+python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage confirm --seed 201 --timeout "$ARL_TIMEOUT"
+touch "$ARL_EXPERIMENT/STOP"
+python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" revise     --protocol "$ARL_REVISED_PROTOCOL" --feedback "$ARL_FEEDBACK"
+python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" resume
+```
+
+`resume`은 실제 사용자 승인에 따라 실행한다. Herdr 관리 세션에서는 stage command를 별도 pane의 shell에 전달하고, 외부 세션에서는 nohup 또는 독립 process로 실행한다.
+
+### 검증
+
+- Python 3.11, Isaac Sim 5.1, torch 2.7 CUDA 12.8과 RTX 5080 실제 환경 사용.
+- 4 env × 48 control step 학습 2회, 4 wave/6 wave play를 각각 수행했다. 최종 smoke에서 24개 episode, train mp4 5개, play mp4 6개, play plot 96개와 실제 checkpoint·CSV를 검증했다.
+- 실제 4-step GPU push probe에서 env2 roll 1.5 rad/s, env0 forward 0.4 m/s, env1 lateral 0.5 m/s 및 command 변화가 지정 step에만 반영됨을 확인했다.
+- 실제 2400-step 제한의 소규모 train에서 첫 rollout 뒤 STOP을 요청했다. 48 step의 안전 경계에서 종료했고 성공 횟수/연속 오류 횟수는 0, 상태는 awaiting_user_feedback였다.
+- CPU synthetic stage 시험에서 실패/중단 제외, 연속 2회 오류 debug consult 및 신규 train 차단, 사용자 재개, n회 종료, confirmation gate를 검증했다.
+- Claude와 실제 독립 분석과 교차 critique를 완료했다. 48-step smoke에서 24/24 정책이 조기 실패하여 recovery 18개 event가 미실행됐고, 원본 데이터를 별도 재집계하여 계획 성공률 0, 조건부 recovery null 및 denominator 0을 검증했다. Claude의 KL 검토에서 AISL-RL CooperativeMAPPO update의 kl_threshold 직접 early-stop 분기가 확인되지 않았다. 연구용 수정 범위는 기존 weight로 유지했다.
+- 첫 play의 camera close callback 오류는 asset tracking 해제 후 수정하여 다음 실제 play에서 traceback이 사라졌다.
+- 실제 smoke 결과 보고서와 전체 artifact는 logs/ARL/G1-gait 아래에 보존했다. 이 checkpoint는 동작 검증용이며 정식 G1-gait baseline 학습은 아직 시작하지 않았다.
+
+### 최종 검증 결과 및 경로
+
+- [기본 6 wave smoke와 Codex/Claude review](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_final_20261221_155212/REPORT.md)
+- [실제 GPU push 및 command 전환 probe](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_final_20261221_155212/push_probe.log)
+- [실제 학습 STOP 검증](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_stop_20261221_155421/REPORT.md)
+- [Confirmation seed 201 검증](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_confirm_20261221_155930/REPORT.md) — 4 wave × 4 env, 16개 episode, 4개 실제 mp4, 종료 코드 0, 상태 awaiting_user_feedback. 새 protocol CLI와 conditional recovery 집계를 실제 실행하였다.
+- 별도 실제 nonzero subprocess 오류 두 번과 사용자 resume, protocol version 2 생성, 신규 train 차단 검증을 통과했다.
+- `python -m compileall -q src/nominal_policy`, `git diff --check`, Automatic RL skill validator 및 독립 신규/변경 함수 docstring 검사(52개 신규 ARL 함수) 통과.
+- Production 학습 budget 및 연구 성능은 아직 검증 대상이다. 사용자 ARL 시작 지시를 기다린다.

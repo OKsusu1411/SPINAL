@@ -21,6 +21,8 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     observation_history_length: int = 5  # Number of policy observations, including the current step.
     state_history_length: int = 5  # Number of critic states, including the current step.
 
+    collect_arl_metrics: bool = False
+
     ## ========== Multi Agent Setting =========== ##
     possible_agents = ["arm", "leg"]
     # Match the configured G1 articulation with 23 movable joints.
@@ -71,8 +73,8 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
     # ===== Gait guidance ===== #
     time_period = 0.35
     z_c = 0.75
-    single_contact_window = 0.2     # [s] duration for full single-support reward
-    air_time_threshold = 0.3        # [s] target swing duration
+    single_contact_window = 0.3     # [s] duration for full single-support reward
+    air_time_threshold = 0.5        # [s] target swing duration
 
     ## ============== Self collision =============== ##
     allowed_collision_bodies = ["left_ankle_pitch_link",

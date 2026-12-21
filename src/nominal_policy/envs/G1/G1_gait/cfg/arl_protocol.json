@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "task": "G1-gait",
+  "algorithm": "MAPPO",
+  "model": "Shared",
+  "n": 6,
+  "train_seed": 42,
+  "train_envs": 4096,
+  "train_steps": 63984,
+  "eval_seed": 101,
+  "eval_envs": 4,
+  "eval_episodes": 6,
+  "confirmation_seeds": [201, 301],
+  "scenario_source": "nominal_policy.arl.g1_gait.DEFAULT_WAVES",
+  "weight_scope": "existing nonnegative w_* fields",
+  "candidate_max_changed_weights": 2,
+  "consecutive_train_error_limit": 2,
+  "train_count": "verified_successes",
+  "recovery": {
+    "velocity_error_mps": 0.2,
+    "tilt_rad": 0.2,
+    "hold_s": 0.5
+  },
+  "comparison": {
+    "failure_rate_increase": 0.02,
+    "survival_decrease_s": 0.2,
+    "tracking_tilt_relative_increase": 0.05,
+    "tracking_tilt_absolute_increase": 0.02,
+    "gait_score": "0.50*alternation + 0.25*cadence_balance + 0.25*min(min_cadence_hz, 1)"
+  },
+  "metrics": {
+    "train": ["reward", "weighted_rewards", "episode_length", "policy_loss", "value_loss", "entropy_loss", "approx_kl", "learning_rate", "physical_metrics"],
+    "play": ["failure_rate", "survival_s", "velocity_rmse_mps", "heading_rmse_rad", "tilt_rms_rad", "tilt_p95_rad", "root_height_mean_m", "vertical_velocity_rms_mps", "contact_ratios", "cadence_hz", "swing_stance_time", "alternation", "gait_score", "stand_drift_m", "stand_speed_rms_mps", "stand_touchdowns", "stance_ankle_speed_rms_mps", "action_rate_rms", "absolute_work_per_distance", "transition_recovery", "push_recovery"]
+  }
+}
