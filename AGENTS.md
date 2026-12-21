@@ -1,16 +1,5 @@
 # SPINAL Research — Codex Instructions
 
-## Scope and Global Rules
-
-Follow `~/.codex/AGENTS.md` together with these project-specific instructions. Read both before starting work. Do not duplicate or replace the global workflow with a separate project protocol.
-
-- SINGLE is the default for a new session. Preserve an explicitly selected mode across tasks; `/init` and task completion do not change it.
-- In SINGLE, obtain explicit approval of `consult.md` before changing source code.
-- In TEAMWORK, Codex owns `consult.md` and `.agentbus/feedback.md`; Claude owns `solution.md` and approved source changes. Approval of `consult.md` authorizes design only; approval of the final `solution.md` authorizes implementation.
-- Use `~/.claude/teamwork.sh` for TEAMWORK communication and follow SEND → ACK → RESULT → NEXT ACTION. An ACK is not completion. Stop dependent work on failed or missing results; inspect timed-out requests before retrying.
-- Only an explicit user command changes modes. Never activate TEAMWORK solely because an agent message arrived or leave it automatically after completing a task.
-- Never stage, commit, or push Git changes. Preserve existing user changes and avoid destructive Git operations.
-
 ## Research Objectives
 
 SPINAL implements learning-based safety control for humanoid robots. The current primary platform is the Unitree G1, 29-DoF.

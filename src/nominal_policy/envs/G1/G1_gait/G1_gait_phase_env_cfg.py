@@ -42,7 +42,7 @@ class G1GaitPhaseEnvCfg(G1BaseEnvCfg):
     w_termination:        float = 200
 
     # Arm rewards
-    w_deviation_arm:     float = 0.1
+    w_deviation_arm:     float = 0.01
     w_limits:            float = 10.0
     w_joint_torque_limit: float = 1.0e-5
     w_joint_torque:       float = 1.0e-7
@@ -51,15 +51,15 @@ class G1GaitPhaseEnvCfg(G1BaseEnvCfg):
     w_action_rate:       float = 1.0e-2
 
     # Leg rewards
-    w_track_lin_vel: float = 3.0
-    w_support_xy:     float = 0.0
+    w_track_lin_vel: float = 4.0
+    w_support_xy:     float = 0.1
     w_deviation_hip:     float = 0.2
     w_track_heading: float = 4.0
     # w_limits
     # w_joint_torque_limit
     # w_joint_torque
     # w_joint_vel
-    w_feet_gait:          float = 6.0
+    w_feet_gait:          float = 4.0
     # w_ation_rate
 
     termination_height: float = 0.35
@@ -67,7 +67,7 @@ class G1GaitPhaseEnvCfg(G1BaseEnvCfg):
     termination_ang_vel: float = 20.0
 
     # ===== Gait guidance ===== #
-    time_period = 0.35
+    time_period = 0.45
     z_c = 0.75
 
     ## ============== Self collision =============== ##

@@ -316,7 +316,7 @@ class G1GaitEnv(G1BaseEnv):
         last_air_time = self.contact_sensors.data.last_air_time[:, self.ankle_contact_roll_link_ids]
         # Require a recorded swing before scoring a touchdown.
         touchdown = first_contact & (last_air_time > 0.0)
-        air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1).clamp_min(0.0)
+        air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1)
 
         # Termination
         terminate_penalty = -self.reset_terminated.float()

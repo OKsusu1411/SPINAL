@@ -71,7 +71,6 @@ python src/nominal_policy/main/play.py --task G1-gait-play --checkpoint <path/to
 - Documentation (`solution.md`, this file, etc.) is written in Korean; code comments and docstrings are written in English. This matches the AISL-RL convention.
 - `.gitignore` excludes every `*.md` except `README.md`, `CLAUDE.md`, `AGENTS.md`, `solution.md`, and `consult.md`. `solution.md` and `consult.md` are kept **untracked** by git despite the whitelist (see repo policy), so treat them as scratch work docs.
 - `AISL-RL/` is a git submodule — changes to the shared `lib` / `wrapper` packages belong in that repo, not here. Do not stage submodule bumps unless the user asks.
-- Follow the mode/handshake rules in `~/.claude/CLAUDE.md` (SINGLE by default; TEAMWORK only on explicit user command).
 
 ## External Agent Configs
 
