@@ -6,72 +6,41 @@ from isaaclab.utils.math import quat_apply
 from nominal_policy.envs.G1.G1_gait.G1_gait_env import G1GaitEnv
 
 
-def scenario(name, vx=0.0, vy=0.0, transitions=(), pushes=()):
+def scenario(name, vx=0.0, vy=0.0, wz=0.0, transitions=(), pushes=()):
     """Build a reproducible command schedule and timed disturbance description.
 
-    Commands are world-frame (vx, vy) in m/s; evaluation resets with yaw 0, so they
-    equal the initial body-frame commands.
+    Commands are (time_s, vx, vy, yaw_rate) in the robot yaw (body) frame, exactly like
+    training. Transitions may omit the yaw rate (0).
     """
     return {"name": name,
-            "commands": [[0.0, vx, vy], *[list(item) for item in transitions]],
+            "commands": [[0.0, vx, vy, wz], *[[*item, 0.0][:4] for item in transitions]],
             "pushes": [[t, list(delta)] for t, delta in pushes]}
 
 
+# Protocol v5: one scenario per environment, one episode each, a single reset per process.
 # Push tuples: (episode time in seconds, body-frame delta velocity [vx, vy, vz, wx, wy, wz]).
-DEFAULT_WAVES = [
-    [
-        scenario("stand"),
-        scenario("slow", 0.4),
-        scenario("normal", 0.8),
-        scenario("fast", 1.2),
-    ],
-    [
-        scenario("forward_left", 0.8, 0.5),
-        scenario("forward_right", 0.8, -0.5),
-        scenario("stand_to_walk", transitions=((3.0, 0.8, 0.0),)),
-        scenario("walk_to_stand", 0.8, transitions=((6.0, 0.0, 0.0),)),
-    ],
-    [
-        scenario("stand_forward_push", pushes=((4.0, (0.4, 0, 0, 0, 0, 0)),)),
-        scenario("normal_lateral_push", 0.8, pushes=((5.0, (0, 0.5, 0, 0, 0, 0)),)),
-        scenario("fast_backward_push", 1.2, pushes=((6.0, (-0.5, 0, 0, 0, 0, 0)),)),
-        scenario("slow_roll_push", 0.4, pushes=((4.5, (0, 0, 0, 1.5, 0, 0)),)),
-    ],
-    [
-        scenario("normal", 0.8),
-        scenario("fast", 1.2),
-        scenario("forward_left", 0.8, 0.5),
-        scenario("forward_right", 0.8, -0.5),
-    ],
-    [
-        scenario("stand_lateral_push", pushes=((5.0, (0, -0.4, 0, 0, 0, 0)),)),
-        scenario("normal_combined_push", 0.8, pushes=((4.0, (0.3, 0, 0, 1.0, 0, 0)),)),
-        scenario("start_stop_pitch_push", transitions=((3.0, 0.8, 0.0), (7.0, 0.0, 0.0)),
-                 pushes=((5.0, (0, 0, 0, 0, 2.0, 0)),)),
-        scenario("diagonal_lateral_push", 0.8, 0.5,
-                 pushes=((6.0, (0, -0.5, 0, 0, 0, 0)),)),
-    ],
-    [
-        scenario("slow_backward_push", 0.4, pushes=((4.0, (-0.5, 0, 0, 0, 0, 0)),)),
-        scenario("fast_lateral_push", 1.2, pushes=((5.0, (0, 0.5, 0, 0, 0, 0)),)),
-        scenario("walk_to_stand_push", 0.8, transitions=((3.0, 0.0, 0.0),),
-                 pushes=((5.0, (0, 0.4, 0, 0, 0, 0)),)),
-        scenario("stand_to_walk_push", transitions=((3.0, 0.8, 0.0),),
-                 pushes=((5.0, (0, 0, 0, 0, -1.5, 0)),)),
-    ],
-    [
-        scenario("stand"),
-        scenario("normal", 0.8),
-        scenario("forward_left", 0.8, 0.5),
-        scenario("fast_backward_push", 1.2, pushes=((6.0, (-0.5, 0, 0, 0, 0, 0)),)),
-    ],
-    [
-        scenario("normal", 0.8),
-        scenario("stand_lateral_push", pushes=((5.0, (0, -0.4, 0, 0, 0, 0)),)),
-        scenario("forward_right", 0.8, -0.5),
-        scenario("walk_to_stand", 0.8, transitions=((6.0, 0.0, 0.0),)),
-    ],
+EVAL_SCENARIOS = [
+    scenario("stand"),
+    scenario("slow_roll_push", 0.4, pushes=((4.5, (0, 0, 0, 1.5, 0, 0)),)),
+    scenario("normal", 0.8),
+    scenario("fast", 1.2),
+    scenario("diagonal_left", 0.6, 0.3),
+    scenario("backward", -0.5),
+    scenario("backward_to_forward", -0.6, transitions=((5.0, 0.6, 0.0),)),
+    scenario("start_stop_pitch_push", transitions=((3.0, 0.8, 0.0), (7.0, 0.0, 0.0)),
+             pushes=((5.0, (0, 0, 0, 0, 2.0, 0)),)),
+    scenario("walk_to_stand_push", 0.8, transitions=((3.0, 0.0, 0.0),),
+             pushes=((5.0, (0, 0.4, 0, 0, 0, 0)),)),
+    scenario("turn_left_in_place", wz=0.6),
+    scenario("stand_turn_stand", transitions=((3.0, 0.0, 0.0, 0.6), (7.0, 0.0, 0.0, 0.0))),
+    scenario("walk_turn_reverse", 0.6, wz=-0.5, transitions=((5.0, 0.6, 0.0, 0.5),)),
+    scenario("backward_turn_reverse", -0.5, wz=0.4, transitions=((5.0, -0.5, 0.0, -0.4),)),
+    scenario("normal_lateral_push", 0.8, pushes=((5.0, (0, 0.5, 0, 0, 0, 0)),)),
+    scenario("fast_backward_push", 1.2, pushes=((6.0, (-0.5, 0, 0, 0, 0, 0)),)),
+    scenario("walk_turn_yaw_push", 0.8, wz=0.5, pushes=((5.0, (0, 0, 0, 0, 0, 1.0)),)),
 ]
+# Mosaic layout of the evaluation video (rows x columns, env ids row-major).
+MOSAIC_GRID = (4, 4)
 
 
 class G1GaitARLEnv(G1GaitEnv):
@@ -79,7 +48,7 @@ class G1GaitARLEnv(G1GaitEnv):
 
     # Extra render passes per view; the RGB annotator can lag one frame behind a camera move.
     arl_render_passes = 2
-    # No schedule until configure_wave(); hooks fall back to the base behavior.
+    # No schedule until configure_scenarios(); hooks fall back to the base behavior.
     arl_commands = None
 
     def __init__(self, cfg, render_mode=None, **kwargs):
@@ -89,26 +58,29 @@ class G1GaitARLEnv(G1GaitEnv):
         super().__init__(cfg, render_mode, **kwargs)
         self.arl_env_ids = torch.arange(self.num_envs, device=self.device)
 
-    def configure_wave(self, scenarios):
+    def configure_scenarios(self, scenarios):
         """Compile each environment's commands and pushes into batched schedule tensors."""
         if len(scenarios) != self.num_envs:
             raise ValueError(f"Expected {self.num_envs} scenarios, got {len(scenarios)}.")
         horizon = self.max_episode_length
         commands = torch.zeros((self.num_envs, horizon, 3), device=self.device)
+        starts = torch.zeros((self.num_envs, horizon), dtype=torch.bool, device=self.device)
         pushes = torch.zeros((self.num_envs, horizon, 6), device=self.device)
         # Compile the scenario table once before simulation (no per-step Python loops).
         for env_id, case in enumerate(scenarios):
-            for seconds, vx, vy in sorted(case["commands"]):
+            for seconds, vx, vy, wz in sorted(case["commands"]):
                 step = round(seconds / self.step_dt)
                 if not 0 <= step < horizon:
                     raise ValueError("Command change outside evaluation episode.")
-                commands[env_id, step:, :2] = commands.new_tensor([vx, vy])
+                commands[env_id, step:] = commands.new_tensor([vx, vy, wz])
+                starts[env_id, step] = True
             for seconds, delta in case["pushes"]:
                 step = round(seconds / self.step_dt)
                 if not 0 <= step < horizon:
                     raise ValueError("Push outside evaluation episode.")
                 pushes[env_id, step] = pushes.new_tensor(delta)
         self.arl_commands = commands
+        self.arl_command_starts = starts
         self.arl_pushes = pushes
         # Only the first episode of each env receives pushes; later auto-reset episodes are unscored.
         self.arl_active = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
@@ -122,16 +94,16 @@ class G1GaitARLEnv(G1GaitEnv):
         """Apply the scheduled command before the policy observation history is updated.
 
         Runs after reset and commander.update() in both reset() and step(), so it overrides
-        any random resample. The next _get_dones() copies the same command into the metrics.
+        any random resample; the base hook then publishes it to observations and rewards.
         """
         if self.arl_commands is not None:
-            cmd = self.arl_commands[self.arl_env_ids, self._schedule_index()]
-            self.commands.vel_command_w.copy_(cmd)
-            self.commands.is_standing_env.copy_(cmd[:, :2].norm(dim=-1) < 1e-6)
-            self.command_inputs_b.copy_(self.commands.command_b)
-            self.command_inputs_yaw.copy_(self.commands.command_yaw)
-            self.command_inputs_w.copy_(self.commands.command_w)
-            self.command_heading.copy_(self.commands.heading)
+            index = self._schedule_index()
+            # Start scheduled body-frame commands through the training commander.
+            ids = self.arl_command_starts[self.arl_env_ids, index].nonzero().flatten()
+            if ids.numel():
+                self.commands.set_command(ids, self.arl_commands[ids, index[ids]])
+            # Random resampling is disabled during evaluation.
+            self.commands.time_left.fill_(1.0e9)
         return super()._get_observations()
 
     def _pre_physics_step(self, actions):
@@ -161,11 +133,12 @@ class G1GaitARLEnv(G1GaitEnv):
         return terminated, timeout
 
     def render(self, recompute=False):
-        """Render a synchronized 2x2 mosaic: env0 top-left, env1 top-right, env2/env3 bottom."""
+        """Render a synchronized mosaic of all views, env ids row-major (MOSAIC_GRID)."""
         if self.render_mode != "rgb_array" or self.viewport_camera_controller is None:
             return super().render(recompute)
-        if self.num_envs != 4:
-            raise RuntimeError("Mosaic rendering expects exactly four environments.")
+        rows, cols = MOSAIC_GRID
+        if self.num_envs != rows * cols:
+            raise RuntimeError(f"Mosaic rendering expects exactly {rows * cols} environments.")
         controller = self.viewport_camera_controller
         # Create the RGB annotator before reading any view.
         if not hasattr(self, "_rgb_annotator"):
@@ -180,8 +153,8 @@ class G1GaitARLEnv(G1GaitEnv):
                 frames.append(np.array(super().render(recompute=True), copy=True))
         finally:
             controller.set_view_env_index(0)
-        return np.concatenate([np.concatenate(frames[:2], axis=1),
-                               np.concatenate(frames[2:], axis=1)], axis=0)
+        return np.concatenate([np.concatenate(frames[row * cols:(row + 1) * cols], axis=1)
+                               for row in range(rows)], axis=0)
 
     def close(self):
         """Disable asset tracking before base cleanup removes the scene."""

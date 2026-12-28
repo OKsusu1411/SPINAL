@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 import shlex
 import shutil
 import subprocess
@@ -58,6 +59,13 @@ def confirmations(trial):
             if folder.is_dir() and "_attempt_" not in folder.name]
 
 
+def reevaluations(trial):
+    """Read evaluation-only replays of a checkpoint under later protocol versions."""
+    return [(folder, read_json(folder / "stage_status.json"))
+            for folder in sorted(trial.glob("reeval_v*"))
+            if folder.is_dir() and "_attempt_" not in folder.name]
+
+
 def experiment_status(experiment):
     """Reconstruct successful training count and consecutive errors from durable records."""
     protocol = read_json(experiment / "protocol.json")
@@ -74,7 +82,8 @@ def experiment_status(experiment):
         elif state in {"succeeded", "interrupted"}:
             errors = 0
     active = next(((trial.name, stage["stage"]) for trial, train, play in records
-                   for stage in (train, play, *(info for _, info in confirmations(trial)))
+                   for stage in (train, play, *(info for _, info in confirmations(trial)),
+                                 *(info for _, info in reevaluations(trial)))
                    if stage.get("state") in ACTIVE), None)
     pending = [trial.name for trial, train, play in records
                if train.get("state") == "succeeded"
@@ -83,7 +92,10 @@ def experiment_status(experiment):
     best = selected_best(experiment, records)
     pending_confirmations = []
     if successes >= limit and not pending and best is not None:
-        baseline = next(trial.name for trial, train, _ in records if train.get("state") == "succeeded")
+        # Baseline = first successful training under the active protocol (falls back to the first overall).
+        succeeded = [(trial, train) for trial, train, _ in records if train.get("state") == "succeeded"]
+        baseline = next((trial.name for trial, train in succeeded
+                         if train.get("protocol_version") == protocol.get("version")), succeeded[0][0].name)
         for trial_name in dict.fromkeys((baseline, best["trial"])):
             for seed in protocol.get("confirmation_seeds", []):
                 path = experiment / trial_name / "confirmation" / f"seed_{seed}" / "stage_status.json"
@@ -156,15 +168,17 @@ def write_comparison(experiment, records):
         if play.get("state") != "succeeded":
             continue
         weights = read_json(trial / "weights.json")
-        for folder, evaluation in [(trial / "play", play), *confirmations(trial)]:
+        for folder, evaluation in [(trial / "play", play), *confirmations(trial), *reevaluations(trial)]:
             if evaluation.get("state") != "succeeded":
                 continue
+            kind = {"play": "primary"}.get(folder.name, "reevaluation"
+                                           if folder.name.startswith("reeval_") else "confirmation")
             with (folder / "summary.csv").open(newline="") as stream:
                 for row in csv.DictReader(stream):
                     rows.append({"trial": trial.name,
                                  "protocol_version": evaluation.get("protocol_version"),
                                  "evaluation_seed": evaluation.get("evaluation_seed"),
-                                 "evaluation_kind": "primary" if folder.name == "play" else "confirmation",
+                                 "evaluation_kind": kind,
                                  **row, **weights})
     if rows:
         cols = list(dict.fromkeys(key for row in rows for key in row))
@@ -172,7 +186,9 @@ def write_comparison(experiment, records):
             writer = csv.DictWriter(stream, fieldnames=cols)
             writer.writeheader()
             writer.writerows(rows)
-        plot_comparison(experiment, [row for row in rows if row["evaluation_kind"] == "primary"])
+        # Re-evaluations sit beside primary plays of their protocol version.
+        plot_comparison(experiment, [row for row in rows
+                                     if row["evaluation_kind"] in ("primary", "reevaluation")])
     best = selected_best(experiment, records)
     if best is not None:
         write_json(experiment / "best.json", best)
@@ -193,8 +209,17 @@ def plot_comparison(experiment, rows):
                ("episodes", "failed"), ("segments", "gait_score"))
     for version in versions:
         frame = data[data["protocol_version"] == version]
-        fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-        for ax, (table, metric) in zip(axes.ravel(), metrics):
+        # Add the new cadence and shoulder diagnostics only when available.
+        extra = tuple(("segments", metric) for metric in (
+            "left_cadence_hz", "right_cadence_hz", "swing_s_asymmetry",
+            "left_shoulder_pitch_range_rad", "right_shoulder_pitch_range_rad",
+            "shoulder_pitch_lr_corr") if metric in set(frame["metric"]))
+        panels = metrics + extra if int(version) >= 2 else metrics
+        fig, axes = plt.subplots(math.ceil(len(panels) / 2), 2,
+                                 figsize=(12, 4 * math.ceil(len(panels) / 2)))
+        for ax in axes.ravel()[len(panels):]:
+            ax.set_visible(False)
+        for ax, (table, metric) in zip(axes.ravel(), panels):
             selected = frame[(frame["table"] == table) & (frame["metric"] == metric)]
             if table == "segments":
                 selected = selected[selected["mode"] == "moving"]
@@ -248,6 +273,10 @@ def write_report(experiment, status, records, best):
             relative = folder.relative_to(experiment)
             lines.append(f"- Confirmation seed {info.get('evaluation_seed')}: {info.get('state')} "
                          f"[summary]({relative}/summary.csv) · [videos]({relative}/videos)")
+        for folder, info in reevaluations(trial):
+            relative = folder.relative_to(experiment)
+            lines.append(f"- Re-evaluation protocol v{info.get('protocol_version')}: {info.get('state')} "
+                         f"[summary]({relative}/summary.csv) · [videos]({relative}/videos)")
         lines.append("")
         if (trial / "analysis.md").is_file():
             lines.extend([(trial / "analysis.md").read_text(), ""])
@@ -276,7 +305,7 @@ def initialize(root, experiment, protocol):
     write_json(experiment / "protocols" / f"protocol_v{protocol['version']:03d}.json", protocol)
     source = experiment / "source_snapshot"
     shutil.copytree(root / "src" / "nominal_policy", source / "nominal_policy",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "logs"))
     for name, command in (("revision.txt", ["git", "rev-parse", "HEAD"]),
                           ("submodules.txt", ["git", "submodule", "status"]),
                           ("working_tree.diff", ["git", "diff", "--", "src"])):

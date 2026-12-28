@@ -48,6 +48,8 @@ Training defaults to 4096 environments; play defaults to one. Both scripts curre
 
 Logs and checkpoints are written beneath `logs/<agent.experiment.directory>/` relative to the working directory, with timestamped run directories.
 
+- For G1-gait ARL, run training and evaluation from `src/nominal_policy/`. Place each new ARL experiment under `src/nominal_policy/logs/ARL/G1-gait/<experiment-id>/`. Preserve the location of an existing experiment while it is running.
+
 ## Architecture and Registration
 
 - Launch `AppLauncher` before importing simulation-dependent task modules and AISL-RL. Preserve this ordering in entry points.

@@ -1,769 +1,654 @@
-# G1-gait Automatic RL — 구현 및 동작 검증
+# Conclusion
 
-## Conclusion
+G1-gait Automatic RL 2차 실험을 6회의 성공 학습으로 진행합니다. 이전 trial_002의 교차 보행을 출발점으로 보행 빈도를 줄이고 양팔의 고정된 자세를 자연스러운 동작으로 개선하는 것이 목표입니다. 사용자가 승인한 범위대로 기존 reward weight뿐 아니라 실제 reward 계산에 사용되는 `single_contact_window`, `air_time_threshold`, `z_c`도 조절합니다. 기존 reward 수식을 이용하여 팔의 페널티와 작업 추종 보상을 독립적으로 조절할 수 있게 합니다.
 
-사용자가 승인한 Automatic RL 구조를 SPINAL에 적용했다. Codex와 Claude는 동일한 원자료를 독립적으로 분석한 뒤 서로의 reward shaping 가설을 비판하고 기존 reward weight만 조절한다. Train, play, 분석·review, 결과 저장을 별도의 trial에서 반복한다.
+# Logic
 
-- 기본 n=6은 성공적으로 종료되고 산출물 검증까지 통과한 학습 횟수이며 baseline을 포함한다.
-- 실패/중단 attempt는 n에 포함하지 않는다. 첫 학습 오류 이후에는 같은 후보를 새 trial 디렉터리에서 자율 재시도한다.
-- 2회 연속 학습 오류가 발생하면 ARL을 종료하고 repository의 consult.md를 디버깅용으로 새로 작성하여 사용자와 원인 및 수정 방향을 검토한다. 성공이나 중단은 연속 오류 횟수를 초기화한다.
-- 사용자 명시적 중단/feedback은 즉시 다음 학습을 정지하고 현재 process를 정리한다. 수정된 protocol과 metric, shaping 방식을 기록한 뒤 user 지시에 따라 재개한다.
-- 마지막 성공 학습의 평가, adversarial review, 지정된 추가 seed 평가 및 종합 보고서까지 마치면 await 상태로 종료한다.
-- 새로운 함수/메서드에 영어 핵심 docstring을 작성했다. Claude에게 G1 평가 adapter와 play entry point의 소스 분석 및 작성을 분담하고 Codex가 실제 시뮬레이션과 통합 검증을 수행했다.
+- `single_contact_window`는 연속 단일 지지가 지정 시간 이상인 동안 1을 반환하는 계단형 보상의 경계입니다. `air_time_threshold`는 착지 시 `last_air_time - threshold`에서 차감되는 시간이며, 상한이나 목표 시간으로 수렴시키는 항은 아닙니다. 따라서 긴 한쪽 지지로 되돌아가는지 함께 확인해야 합니다. `time_period`는 현재 G1-gait reward에서 참조되지 않습니다. 종료 조건과 학습 파라미터는 고정하여 비교 기준을 유지합니다.
+- 이전 trial_002의 이동 평균 cadence는 좌/우 1.899/1.866 Hz, swing 0.196/0.209 s, swing asymmetry 0.168입니다. 정상 속도에서 발당 0.8–1.5 Hz, swing 0.25초 이상을 우선 검토하며 속도별로 나누어 좌우 대칭·교대 착지·미끄러짐·추종·균형을 관측합니다. 이 범위는 이번 실험에서 사용할 정성적 판단의 출발점입니다.
+- 팔 agent의 action rate 및 joint velocity 비용을 독립 조절하고 기존 속도/heading 추종 reward를 팔에도 선택적으로 제공하여 운동의 작업 기여를 유도합니다. 계수 기본값은 기존 reward와 동일하게 설정합니다. 팔의 운동량 자체를 직접 보상하는 항을 추가하면 과도한 흔들기 가능성이 있어 우선 현재 task reward의 계수를 이용합니다.
+- 평가에서는 양측 shoulder/hip pitch의 기본 자세 대비 각도·속도, 양팔 각도의 p95−p05 변화폭, 평균 offset, 상관 관계와 팔/몸통의 속도 RMS를 기록합니다. 상관은 변동이 거의 없으면 결측입니다. 동일 조건에서 걷기와 정지 동작을 분리하고 영상으로 검토합니다.
+- 이전 best와 trial_002 checkpoint를 v2 조건에서 다시 평가합니다. 초기 root x/y 속도 및 yaw 각속도에 작은 seed 기반 변동을 주어 독립 confirmation을 개선합니다. 초기 자세, command/push schedule 및 학습 seed 42는 유지합니다. 재평가 및 소규모 검증은 6회 학습 예산에 포함하지 않습니다.
+- 성공한 학습마다 원시 기록과 영상, 양 agent의 독립 분석 및 교차 검토를 저장하고 다음 reward parameter를 결정합니다. 6회 이후 baseline/best의 별도 seed 확인 평가 및 최종 보고서를 정리합니다. STOP 및 연속 2회 학습 오류 시 기존 지침에 따라 중단합니다. 사용자 보고서는 한국어 존댓말, 내부 분석과 Claude 대화는 영어로 작성합니다.
 
-현재 검증 단계에서 연구용 reward weight는 변경하지 않았다. 기본 4096환경 × 63,984 step의 장기 학습은 사용자의 ARL 시작 지시에 따라 진행한다.
+# Code
 
-## Logic
+## Codex 소유 변경 사항
 
-### ARL 초기 protocol
+아래 diff는 현재 checkout에 적용할 정확한 코드입니다. 기존 CLI 및 snapshot 파일 이름은 호환성을 위해 유지합니다.
 
-`src/nominal_policy/envs/G1/G1_gait/cfg/arl_protocol.json`에 기본값을 저장했다. MAPPO Shared, train seed 42, 4096 env, 63,984 control step, evaluation seed 101, 4 env × 6 episode, 최종 confirmation seed 201 및 301이다. 기본 G1 episode는 10초, physics step 0.005초, control step 0.02초다. n은 시작 시 변경할 수 있다.
+```diff
+--- a/src/nominal_policy/main/train.py
++++ b/src/nominal_policy/main/train.py
+@@ -101,11 +101,16 @@
+         weights = json.loads(Path(args_cli.arl_weights).read_text())
+         if not isinstance(weights, dict):
+             raise ValueError("Reward weights must be a JSON object.")
++        # Tune active reward parameters without changing reset or termination rules.
++        reward_parameters = {name for name in dir(env_cfg) if name.startswith("w_")}
++        reward_parameters.update({"single_contact_window", "air_time_threshold", "z_c"})
+         for key, value in weights.items():
+-            if not key.startswith("w_") or not hasattr(env_cfg, key):
+-                raise ValueError(f"Unknown reward weight: {key}")
++            if key not in reward_parameters or not hasattr(env_cfg, key):
++                raise ValueError(f"Unknown reward parameter: {key}")
+             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+-                raise ValueError(f"Invalid reward weight: {key}")
++                raise ValueError(f"Invalid reward parameter: {key}")
++            if key in {"single_contact_window", "z_c"} and value <= 0:
++                raise ValueError(f"Reward parameter must be positive: {key}")
+             setattr(env_cfg, key, float(value))
+         env_cfg.collect_arl_metrics = True
+     if args_cli.train_steps is not None:
+@@ -127,8 +132,8 @@
+         log_dir = os.path.abspath(args_cli.output_dir)
+         Path(log_dir).mkdir(parents=True, exist_ok=True)
+     if args_cli.arl_weights is not None:
+-        actual_weights = {name: getattr(env_cfg, name) for name in dir(env_cfg)
+-                          if name.startswith("w_")}
++        # Preserve reward thresholds and arm-specific coefficients in every snapshot.
++        actual_weights = {name: getattr(env_cfg, name) for name in sorted(reward_parameters)}
+         Path(log_dir, "weights.json").write_text(json.dumps(actual_weights, indent=2))
+         publish_progress(log_dir, "initializing", step=0, total_steps=cfg["train"]["timesteps"])
+         if args_cli.video:
+--- a/src/nominal_policy/main/play_arl.py
++++ b/src/nominal_policy/main/play_arl.py
+@@ -91,7 +91,7 @@
+     return agent
 
-| Wave | Env 0 | Env 1 | Env 2 | Env 3 |
-| --- | --- | --- | --- | --- |
-| 0 | Stand | Slow | Normal | Fast |
-| 1 | Forward-left | Forward-right | Stand → walk | Walk → stand |
-| 2 | Stand + forward push | Normal + lateral push | Fast + backward push | Slow + roll push |
-| 3 | Normal | Fast | Forward-left | Forward-right |
-| 4 | Stand + lateral push | Normal + combined push | Start/stop + pitch push | Diagonal + lateral push |
-| 5 | Slow + backward push | Fast + lateral push | Walk → stand + push | Stand → walk + push |
 
-Slow/normal/fast의 기본 속도는 0.4/0.8/1.2 m/s, diagonal은 (0.8, ±0.5) m/s이다. 각 wave의 실제 command와 push 시간 및 크기는 manifest에 기록한다. 처음 종료된 episode만 계산하고 다음 자동 reset episode는 평가에서 제외한다. Stand와 moving metric은 분리한다. 기존 training reward와 domain randomization을 유지하며, evaluation에서만 schedule을 적용한다.
+-def build_env_cfg(cfg):
++def build_env_cfg(cfg, protocol):
+     """Use the training env config, but remove random pushes/yaw and track one robot per view."""
+     env_cfg = parse_env_cfg(args.task, device=args.device, num_envs=args.num_envs)
+     env_cfg.seed = args.seed
+@@ -104,6 +104,11 @@
+     env_cfg.events.push_robot = None
+     # Fixed initial yaw makes world-frame commands and pushes comparable across candidates.
+     env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
++    # A frozen seed-dependent initial velocity range makes confirmations distinct.
++    for axis, bounds in protocol.get("evaluation_reset_velocity", {}).items():
++        if axis not in ("x", "y", "yaw") or len(bounds) != 2 or not all(map(math.isfinite, bounds)) or bounds[0] > bounds[1]:
++            raise ValueError(f"Invalid evaluation reset velocity range: {axis}")
++        env_cfg.events.reset_base.params["velocity_range"][axis] = tuple(bounds)
+     # Commands are overwritten every step; a long resampling time just avoids needless resamples.
+     env_cfg.commands.resampling_time_range = (20.0, 20.0)
+     env_cfg.plotter = None
+@@ -138,7 +143,7 @@
+                      completed_episodes=0)
 
-| Metric | 측정 |
-| --- | --- |
-| Train | raw/weighted rewards, episode length, policy/value/entropy loss, KL, learning rate, 물리 metric |
-| Safety / tracking | failure, survival, velocity/heading RMSE, tilt RMS/p95, root height, vertical velocity |
-| Gait / contact | cadence, stance/swing, alternation, 비대칭, single/double support, flight, stance ankle speed |
-| Standing | drift, speed RMS, touchdown, support |
-| Smoothness / effort | action rate RMS, absolute mechanical work per distance |
-| Recovery | 계획 event 성공률, event 실행률, 실제 실행 event의 조건부 recovery rate, 회복 시간 및 peak error/tilt |
-
-Gait score는 moving segment에만 적용하며 alternation 0.50, 좌우 cadence balance 0.25, min cadence의 1 Hz 정규화 값 0.25를 사용한다. 초기 recovery gate는 velocity error ≤0.2 m/s, tilt ≤0.2 rad를 0.5초 유지하는 시점이며 protocol에서 수정할 수 있다. 사용자 피드백은 version이 붙은 protocol로 관리하고 필요한 경우 원시 trajectory 재집계 또는 checkpoint 재평가를 통해 비교한다.
-
-### 진행 상태와 중단
-
-```mermaid
-flowchart TD
-    A[Prepare protocol and trial] --> B[Train]
-    B --> C{Verified success?}
-    C -->|Yes| D[Increment successful count]
-    C -->|First error| E[New attempt with same weights]
-    E --> B
-    C -->|Two consecutive errors| F[Rewrite debugging consult and stop]
-    C -->|Interruption| G[Preserve partial artifacts]
-    G --> H[Resume on user direction if user interrupted]
-    D --> I[Play ARL]
-    I --> J[Codex and Claude independent review]
-    J --> K[Cross critique and resolution]
-    K --> L{Successful count reaches n?}
-    L -->|No| A
-    L -->|Yes| M[Confirmation evaluation and final report]
-    M --> N[Awaiting user feedback]
+     cfg = load_cfg_from_registry(args.task, "rl_mappo_cfg_entry_point")
+-    env_cfg = build_env_cfg(cfg)
++    env_cfg = build_env_cfg(cfg, protocol)
+     raw_env = G1GaitARLEnv(cfg=env_cfg, render_mode="rgb_array")
+     raw_env.arl_render_passes = args.render_passes
+     dt = raw_env.step_dt
+@@ -149,6 +154,7 @@
+         "num_envs": args.num_envs, "episodes_per_env": args.episodes,
+         "step_dt": dt, "max_episode_steps": horizon,
+         "protocol_version": protocol.get("version"), "recovery_criteria": criteria,
++        "reset_velocity_range": env_cfg.events.reset_base.params["velocity_range"],
+         "command_frame": "world xy (m/s), initial yaw 0",
+         "push_frame": "body-frame root velocity delta [vx, vy, vz, wx, wy, wz] applied before physics",
+         "video_quadrants": {"top_left": 0, "top_right": 1, "bottom_left": 2, "bottom_right": 3},
+@@ -185,6 +191,11 @@
+             try:
+                 # Full reset of all four envs; the reset frame starts the recording.
+                 obs, _, infos = env.reset()
++                # Capture the actual pre-action initial state for matched-seed verification.
++                initial = torch.cat((raw_env._robot.data.root_lin_vel_w,
++                                     raw_env._robot.data.root_ang_vel_w), dim=-1)
++                (output / f"initial_velocity_wave_{wave_id:02d}.json").write_text(
++                    json.dumps(initial.cpu().tolist(), indent=2))
+                 with torch.no_grad():
+                     for step in range(horizon):
+                         if stop_requested():
+--- a/src/nominal_policy/arl/experiment.py
++++ b/src/nominal_policy/arl/experiment.py
+@@ -3,6 +3,7 @@
+ import argparse
+ import csv
+ import json
++import math
+ import shlex
+ import shutil
+ import subprocess
+@@ -193,8 +194,17 @@
+                ("episodes", "failed"), ("segments", "gait_score"))
+     for version in versions:
+         frame = data[data["protocol_version"] == version]
+-        fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+-        for ax, (table, metric) in zip(axes.ravel(), metrics):
++        # Add the new cadence and shoulder diagnostics only when available.
++        extra = tuple(("segments", metric) for metric in (
++            "left_cadence_hz", "right_cadence_hz", "swing_s_asymmetry",
++            "left_shoulder_pitch_range_rad", "right_shoulder_pitch_range_rad",
++            "shoulder_pitch_lr_corr") if metric in set(frame["metric"]))
++        panels = metrics + extra if int(version) >= 2 else metrics
++        fig, axes = plt.subplots(math.ceil(len(panels) / 2), 2,
++                                 figsize=(12, 4 * math.ceil(len(panels) / 2)))
++        for ax in axes.ravel()[len(panels):]:
++            ax.set_visible(False)
++        for ax, (table, metric) in zip(axes.ravel(), panels):
+             selected = frame[(frame["table"] == table) & (frame["metric"] == metric)]
+             if table == "segments":
+                 selected = selected[selected["mode"] == "moving"]
 ```
 
-Supervisor는 외부 subprocess를 실행하고 stdout/stderr를 파일에 저장한다. Herdr 관리 pane에서 실행할 때는 별도 shell pane을 우선 사용한다. 현재 작업 세션에서는 HERDR_ENV가 설정되지 않아 별도 shell subprocess를 사용했다. Child는 1초마다 확인하고 상태 JSON은 약 30초마다 저장한다. Codex는 약 60초 간격으로 작은 JSON을 읽으며 10분 heartbeat 정체 시 log tail, GPU 및 process 상태로 원인을 확인한다. 성공은 정상 종료 코드, 목표 step/episode, checkpoint, 유효한 metric CSV/plot 및 실제 영상이 모두 충족되어야 한다.
+## Claude 담당 변경 사항
 
-User STOP 발생 시 자율적 후속 학습을 정지한다. Child에게 별도 stop sentinel을 전달하고 rollout/step 경계 cleanup을 기다린다. 필요할 경우 owned process group에만 SIGTERM/SIGKILL을 전달한다. 명시적 사용자 중단은 사용자 지시 이후 재개하고 복구 가능한 비사용자 중단/첫 실패는 다음 attempt에서 다시 실행한다. 두 연속 실패 시 debug consult를 생성하고 추가 실행을 금지한다.
-
-각 agent는 학습 대기 중 context 사용량이 50% 이상이면 experiment 및 review 상태를 저장한 후 interactive session의 /compact를 수행한다. 현재 Claude CLI non-interactive 검토에서는 직접 slash command를 사용할 수 없으므로 영속 파일을 통해 세션 간 작업 상태를 전달했다.
-
-### 산출물
-
-```text
-logs/ARL/G1-gait/<experiment>/
-    protocol.json, protocols/, feedback.md, status.json, REPORT.md
-    source_snapshot/, comparison.csv, comparison_v<version>.png, best.json
-    trial_000/
-        proposal.json, weights.json, weight_overrides.json
-        train/{train.log, progress.json, stage_status.json, agent_<step>.pt,
-               events.out.tfevents.*, metrics.csv, plots/, videos/}
-        play/{play.log, progress.json, stage_status.json, scenario_manifest.json,
-              trajectory.csv, episodes.csv, segments.csv, recovery.csv,
-              summary.csv, summary.json, plots/, videos/, waves/}
-        review/{codex_analysis.md, claude_analysis.md, codex_critique.md,
-                claude_critique.md, resolution.md}
-        analysis.md, decision.json
-        confirmation/seed_<seed>/
-```
-
-Actual successful trial 수는 stage_status에서 재구성한다. 실패한 play/confirmation 재시도는 기존 stage를 timestamp가 붙은 별도 경로에 보존한다. Review file 및 decision을 검사하기 전에는 다음 train을 시작할 수 없다. Code는 소유한 stage를 file lock으로 직렬화하고 동일 경로 중복 실행을 막는다.
-
-## Code
-
-아래는 적용된 source의 핵심 코드이다. 각 링크의 실제 파일에는 전체 구현과 함수별 영어 설명이 있다.
-
-
-### G1 config
-
-[src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py:13](src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py#L13)
-
-ARL을 사용하는 경우에만 pre-reset metric 수집을 켠다.
+`src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py`의 reward 구간에는 기본값이 기존 수식과 동등한 독립 팔 계수를 추가합니다.
 
 ```python
-
-# Training Environment
-@configclass
-class G1GaitEnvCfg(G1BaseEnvCfg):
-    ## ==================== Environment parameters ==================== ##
-    episode_length_s = 10.0
-    sim_dt = 1/200
-    decimation = 4
-    observation_history_length: int = 5  # Number of policy observations, including the current step.
-    state_history_length: int = 5  # Number of critic states, including the current step.
+# Arm-specific coefficients; defaults preserve the original reward.
+w_arm_action_rate_scale: float = 1.0
+w_arm_joint_vel_scale: float = 1.0
+w_arm_joint_torque_scale: float = 1.0
+w_arm_track_lin_vel: float = 0.0
+w_arm_track_heading: float = 0.0
 ```
 
+`G1_gait_env.py`의 `_get_rewards`에서 기존 arm velocity, torque, action rate 항에 각각 해당 scale을 곱하고 기존 `lin_vel_rewards`와 `heading_rewards`에 팔 전용 weight를 곱하여 더합니다. `extras["reward"]`에 팔 tracking raw 항을 기록합니다. `_collect_arl_metrics`에서는 좌우 순서를 명시한 shoulder/hip pitch joint ID를 사용하여 pre-reset 시점의 각도 편차와 속도를 로깅합니다. `src/nominal_policy/arl/metrics.py`의 `train_metric_values`, `summarize_episode`, `trajectory_frame`, `save_play_plots`를 연결하여 실제 effective weight, 양팔 움직임과 양팔/다리 관계, 물리적 arm/torso 속도, 별도의 상체 시계열 plot을 산출합니다. 상세 실제 diff는 구현 후 이 문서에 포함합니다.
 
-### G1 train/play 공통 metric
+## 검증
 
-[src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py:470](src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py#L470)
+Isaac Lab 환경에서 syntax check 및 최소 환경 수의 짧은 train을 수행하고 reward parameter snapshot, 새 metric, finite loss, checkpoint 및 영상 기록을 확인합니다. 이어서 기존 checkpoint를 4개 env, 6 wave 조건으로 재평가하여 새 metric 및 reset seed 기록을 검증합니다. 정식 학습은 동일한 Herdr foreground pane에서 4096 env / 63984 step을 사용합니다.
 
-종료 상태와 접촉, raw command, 속도, 자세, 동작 및 effort를 reset 이전 상태에서 clone한다. 기존 reward 수식은 유지하며 raw height/termination 항목을 기록한다.
+## Protocol v2
 
-```python
-    def _collect_arl_metrics(self, terminated, timeout):
-        """Capture pre-reset physical metrics and terminal flags for train and play."""
-        sensor = self.contact_sensors
-        cols = self.arl_contact_ids
-        data = sensor.data
-        stance = data.current_contact_time[:, cols]
-        air = data.current_air_time[:, cols]
-        last_air = data.last_air_time[:, cols]
-        last_stance = data.last_contact_time[:, cols]
-        tol = 0.5 * self.physics_dt
-        touchdown = sensor.compute_first_contact(self.step_dt, abs_tol=tol)[:, cols] & (last_air > 0)
-        liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tol)[:, cols] & (last_stance > 0)
-        arm_delta = self.actions["arm"] - self.prev_actions["arm"]
-        leg_delta = self.actions["leg"] - self.prev_actions["leg"]
-        values = {
-            "command_world_xy": self.command_inputs_w[:, :2],
-            "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
-            "command_xy": self.command_inputs_yaw[:, :2],
-            "velocity_xy": self.vel_yaw[:, :2],
-            "heading_rad": wrap_to_pi(self.command_heading - self.root_heading).squeeze(-1),
-            "tilt_rad": torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1)),
-            "root_height_m": self.root_pos_w[:, 2],
-            "root_pos_w": self.root_pos_w,
-            "contact": stance > 0,
-            "touchdown": touchdown,
-            "liftoff": liftoff,
-            "last_air_s": last_air,
-            "last_stance_s": last_stance,
-            "single_support_s": torch.minimum(stance, air.flip((1,))).amax(dim=1),
-            "ankle_speed_mps": self._robot.data.body_link_lin_vel_w[:, self.arl_foot_ids, :2].norm(dim=-1),
-            "arm_action_rate_sq": arm_delta.square().mean(-1) / self.step_dt ** 2,
-            "leg_action_rate_sq": leg_delta.square().mean(-1) / self.step_dt ** 2,
-            "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(-1),
-            "speed_mps": self.root_lin_vel_w[:, :2].norm(dim=-1),
-            "terminated": terminated,
-            "timeout": timeout,
-        }
-        self.extras["arl_metrics"] = {key: value.detach().clone()
-                                      for key, value in values.items()}
+`src/nominal_policy/envs/G1/G1_gait/cfg/arl_protocol.json`에서 version=2, n=6, 유효 reward parameter 허용 범위, 3개 이내 동시 변경, 이전 trial_000/002 reference, x/y/yaw 초기 속도 범위 ±0.05, 보행과 팔 동작의 soft target 및 내부/보고서 언어를 명시합니다. 최종 JSON 설정은 이 문서 끝에 포함합니다.
+
+```json
+{
+  "version": 2,
+  "task": "G1-gait",
+  "algorithm": "MAPPO",
+  "model": "Shared",
+  "n": 6,
+  "train_seed": 42,
+  "train_envs": 4096,
+  "train_steps": 63984,
+  "eval_seed": 101,
+  "eval_envs": 4,
+  "eval_episodes": 6,
+  "confirmation_seeds": [
+    201,
+    301
+  ],
+  "scenario_source": "nominal_policy.arl.g1_gait.DEFAULT_WAVES",
+  "weight_scope": "all active nonnegative reward cfg weights and single_contact_window, air_time_threshold, z_c; arm-specific coefficients; frozen termination rules and environment/optimizer settings",
+  "candidate_max_changed_weights": 3,
+  "consecutive_train_error_limit": 2,
+  "train_count": "verified_successes",
+  "recovery": {
+    "velocity_error_mps": 0.2,
+    "tilt_rad": 0.2,
+    "hold_s": 0.5
+  },
+  "comparison": {
+    "failure_rate_increase": 0.02,
+    "survival_decrease_s": 0.2,
+    "tracking_tilt_relative_increase": 0.05,
+    "tracking_tilt_absolute_increase": 0.02,
+    "gait_score": "0.50*alternation + 0.25*cadence_balance + 0.25*min(min_cadence_hz, 1)",
+    "gait_score_role": "legacy diagnostic only; select via cadence, swing symmetry, posture, arm dynamics and task performance",
+    "cadence_hz_per_foot_soft_targets": {
+      "slow_0.4": [
+        0.6,
+        1.2
+      ],
+      "normal_0.8": [
+        0.8,
+        1.5
+      ],
+      "fast_1.2": [
+        1.0,
+        1.7
+      ]
+    },
+    "swing_duration_soft_min_s": 0.25,
+    "swing_asymmetry_soft_max": 0.6,
+    "arm_pitch_range_soft_rad": [
+      0.1,
+      0.6
+    ],
+    "arm_coordination": "inspect signed shoulder/shoulder and shoulder/hip correlation, angular velocity, static offset, torso motion; check video and reject flailing or excessive standing movement",
+    "segment_interpretation": "separate stand/moving; report full segments and steady windows excluding first 2 s after reset or command change and recovery after pushes; short/failed trajectories remain in failure denominator",
+    "gates_reference": "Safety failure and survival gates versus replayed prior trial_000; tracking and tilt relative to replayed prior trial_002 using previous tolerances. Prefer eligible new candidate with improved symmetric cadence and arm dynamics. If none eligible, label local best provisional; do not claim it supersedes previous best."
+  },
+  "metrics": {
+    "train": [
+      "reward",
+      "weighted_rewards",
+      "episode_length",
+      "policy_loss",
+      "value_loss",
+      "entropy_loss",
+      "approx_kl",
+      "learning_rate",
+      "physical_metrics",
+      "shoulder_pitch_deviation",
+      "shoulder_pitch_velocity",
+      "arm_joint_velocity",
+      "torso_joint_velocity"
+    ],
+    "play": [
+      "failure_rate",
+      "survival_s",
+      "velocity_rmse_mps",
+      "heading_rmse_rad",
+      "tilt_rms_rad",
+      "tilt_p95_rad",
+      "root_height_mean_m",
+      "vertical_velocity_rms_mps",
+      "contact_ratios",
+      "cadence_hz",
+      "swing_stance_time",
+      "alternation",
+      "gait_score",
+      "stand_drift_m",
+      "stand_speed_rms_mps",
+      "stand_touchdowns",
+      "stance_ankle_speed_rms_mps",
+      "action_rate_rms",
+      "absolute_work_per_distance",
+      "transition_recovery",
+      "push_recovery",
+      "shoulder_pitch_range_rad",
+      "shoulder_pitch_offset_rad",
+      "shoulder_pitch_lr_corr",
+      "shoulder_hip_pitch_corr",
+      "arm_joint_velocity_rms",
+      "torso_joint_velocity_rms",
+      "initial_root_velocity"
+    ]
+  },
+  "evaluation_reset_velocity": {
+    "x": [
+      -0.05,
+      0.05
+    ],
+    "y": [
+      -0.05,
+      0.05
+    ],
+    "yaw": [
+      -0.05,
+      0.05
+    ]
+  },
+  "reference_experiment": "arl_20261221_191741",
+  "reference_trials": [
+    "trial_000",
+    "trial_002"
+  ],
+  "internal_language": "English",
+  "user_report_language": "polite Korean"
+}
 ```
 
+## 공통 stage artifact 검증
 
-### Train weight 적용
+`src/nominal_policy/arl/runner.py`의 train 및 play 검증에서는 실제 적용된 reward parameter 일치 여부, 새 상체 plot과 segment metric, reset 기록을 검증합니다. 기존 play 검증을 공통 함수로 분리하여 이전 checkpoint를 평가할 때도 동일한 기준을 사용합니다.
 
-[src/nominal_policy/main/train.py:97](src/nominal_policy/main/train.py#L97)
+```diff
+--- a/src/nominal_policy/arl/runner.py
++++ b/src/nominal_policy/arl/runner.py
+@@ -126,6 +126,11 @@
+         raise RuntimeError("Training did not reach the required final step.")
+     checkpoint = directory / f"agent_{target}.pt"
+     require_files(directory, [checkpoint.name, "weights.json"])
++    # Validate the effective configuration against the submitted candidate.
++    actual = read_json(directory / "weights.json")
++    for key, value in proposal["weights"].items():
++        if actual.get(key) != value:
++            raise RuntimeError(f"Reward parameter mismatch: {key}")
+     status["state"] = "verifying_artifacts"
+     write_json(directory / "stage_status.json", status)
+     export_train_metrics(root, directory)
+@@ -146,7 +151,7 @@
+     videos = verify_videos(directory / "videos")
+     if target >= 4000 and len(videos) != 5:
+         raise RuntimeError("Expected five training video clips.")
+-    write_json(trial / "weights.json", read_json(directory / "weights.json"))
++    write_json(trial / "weights.json", actual)
+     status["checkpoint"] = str(checkpoint)
 
-기존 w_* field의 값만 JSON으로 받아 적용한다. 목표 step 및 전체 weight snapshot을 저장한다.
 
-```python
+@@ -162,13 +167,18 @@
+                  "--num_envs", 4, "--episodes", protocol["eval_episodes"],
+                  "--protocol", trial.parent / "protocol.json"],
+                 directory, stop_file, timeout, status)
++    status["state"] = "verifying_artifacts"
++    write_json(directory / "stage_status.json", status)
++    verify_play_artifacts(directory, protocol)
++
++
++def verify_play_artifacts(directory, protocol):
++    """Validate complete play evidence for a trial or an external reference replay."""
+     waves = protocol["eval_episodes"]
+     progress = read_json(directory / "progress.json")
+     if (progress.get("state") != "finished" or progress.get("wave") != waves
+             or progress.get("completed_episodes") != 4 * waves):
+         raise RuntimeError("Play did not complete all planned episodes.")
+-    status["state"] = "verifying_artifacts"
+-    write_json(directory / "stage_status.json", status)
+     require_files(directory, ["trajectory.csv", "episodes.csv", "segments.csv",
+                               "recovery.csv", "summary.csv", "summary.json",
+                               "scenario_manifest.json"])
+@@ -177,12 +187,23 @@
+     expected = [(wave, env) for wave in range(waves) for env in range(4)]
+     if sorted(episodes) != expected:
+         raise RuntimeError("Evaluation episode IDs are incomplete or duplicated.")
++    plots = ["tracking.png", "gait.png", "action_rate.png", "episode_distributions.png"]
++    if protocol.get("version", 1) >= 2:
++        plots.append("upper_body.png")
++        with (directory / "segments.csv").open(newline="") as stream:
++            columns = csv.DictReader(stream).fieldnames or []
++        required = {"left_shoulder_pitch_range_rad", "right_shoulder_pitch_range_rad",
++                    "shoulder_pitch_lr_corr"}
++        if not required.issubset(columns):
++            raise RuntimeError("Upper-body segment metrics are missing.")
+     for wave in range(waves):
+         verify_videos(directory / "videos" / f"wave_{wave:02d}")
++        if protocol.get("evaluation_reset_velocity"):
++            initial = read_json(directory / f"initial_velocity_wave_{wave:02d}.json")
++            if len(initial) != 4 or any(len(row) != 6 or not all(map(math.isfinite, row)) for row in initial):
++                raise RuntimeError("Invalid initial root velocity evidence.")
+         for env in range(4):
+-            require_files(directory / "plots" / f"wave_{wave:02d}" / f"env_{env}",
+-                          ["tracking.png", "gait.png", "action_rate.png",
+-                           "episode_distributions.png"])
++            require_files(directory / "plots" / f"wave_{wave:02d}" / f"env_{env}", plots)
 
-    if args_cli.arl_weights is not None:
-        if args_cli.task != "G1-gait" or algorithm != "mappo" or model != "shared":
-            raise ValueError("ARL currently supports G1-gait MAPPO Shared.")
-        weights = json.loads(Path(args_cli.arl_weights).read_text())
-        if not isinstance(weights, dict):
-            raise ValueError("Reward weights must be a JSON object.")
-        for key, value in weights.items():
-            if not key.startswith("w_") or not hasattr(env_cfg, key):
-                raise ValueError(f"Unknown reward weight: {key}")
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"Invalid reward weight: {key}")
-            setattr(env_cfg, key, float(value))
-        env_cfg.collect_arl_metrics = True
-    if args_cli.train_steps is not None:
-        steps = args_cli.train_steps
-        if steps <= 0 or steps % cfg["agent"]["rollouts"]:
-            raise ValueError("Train steps must be a positive multiple of rollouts.")
-        cfg["train"]["timesteps"] = steps
 
-    # specify directory for logging experiments (load checkpoint)
-    log_root_path = os.path.join("logs", cfg["agent"]["experiment"]["directory"])
-    log_root_path = os.path.abspath(log_root_path)
-    log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + f"_{algorithm}"
-    print(f"[INFO] Loading experiment from directory: {log_root_path}")
-    print(f"[INFO] Exact experiment name requested from command line: {log_dir}")
-    if cfg["agent"]["experiment"]["experiment_name"]:
-        log_dir += f"_{cfg['agent']['experiment']['experiment_name']}"
-    log_dir = os.path.join(log_root_path, log_dir)
-    if args_cli.output_dir is not None:
-        log_dir = os.path.abspath(args_cli.output_dir)
-        Path(log_dir).mkdir(parents=True, exist_ok=True)
-    if args_cli.arl_weights is not None:
-        actual_weights = {name: getattr(env_cfg, name) for name in dir(env_cfg)
-                          if name.startswith("w_")}
-        Path(log_dir, "weights.json").write_text(json.dumps(actual_weights, indent=2))
-        publish_progress(log_dir, "initializing", step=0, total_steps=cfg["train"]["timesteps"])
-        if args_cli.video:
-            env_cfg.viewer = ViewerCfg(origin_type="asset_root", asset_name="robot",
-                                       env_index=0, eye=(0.0, 3.0, 0.5),
-                                       lookat=(0.0, 0.0, 0.0))
+ def run_stage(root, experiment, trial, stage, timeout, seed=None):
 ```
 
+## 실제 팔 reward 및 metric 코드
 
-### Train 종료와 cleanup
+Claude가 담당한 세 파일을 검토했습니다. 상체 plot에서는 허리 각도(rad)와 관절 속도(rad/s)를 분리하여 표시하도록 반영했습니다. 실제 diff는 아래와 같습니다.
 
-[src/nominal_policy/main/train.py:575](src/nominal_policy/main/train.py#L575)
+```diff
+diff --git a/src/nominal_policy/arl/metrics.py b/src/nominal_policy/arl/metrics.py
+index e0935de..b4373a3 100644
+--- a/src/nominal_policy/arl/metrics.py
++++ b/src/nominal_policy/arl/metrics.py
+@@ -24,6 +24,27 @@ for group in ("Arm", "Leg"):
+         f"{group}_Torque": "w_joint_torque", f"{group}_Vel": "w_joint_vel",
+         f"{group}_Action_Rate": "w_action_rate",
+     })
++# Arm penalties use the shared weight times an arm-only scale; arm tracking has its own weight.
++REWARD_WEIGHTS.update({
++    "Arm_Torque": ("w_joint_torque", "w_arm_joint_torque_scale"),
++    "Arm_Vel": ("w_joint_vel", "w_arm_joint_vel_scale"),
++    "Arm_Action_Rate": ("w_action_rate", "w_arm_action_rate_scale"),
++    "Arm_Linear_Velocity": "w_arm_track_lin_vel",
++    "Arm_Heading": "w_arm_track_heading",
++})
++
++# Correlations are reported only when both signals move at least this much (p95 - p05).
++MIN_DYNAMIC_RANGE_RAD = 0.05
++MIN_CORRELATION_SAMPLES = 25
++
++
++def effective_weight(cfg, name):
++    """Return the product of the configured weights applied to a raw reward tag."""
++    names = REWARD_WEIGHTS[name]
++    weight = 1.0
++    for attr in (names,) if isinstance(names, str) else names:
++        weight *= getattr(cfg, attr)
++    return weight
 
-Rollout boundary의 stop 감지, writer/video 종료, 실패/중단 marker 및 정확한 완료 step 검증을 적용한다.
 
-```python
-            states = next_states
-            infos = next_infos
-            if arl and timestep % buffer.buffer_size == 0 and stop_requested():
-                raise InterruptedError("ARL stop requested.")
+ def train_metric_values(data, raw_rewards, cfg):
+@@ -49,10 +70,20 @@ def train_metric_values(data, raw_rewards, cfg):
+         td = data["touchdown"][:, idx]
+         values[f"Physical / {side}_touchdown_fraction"] = td
+         values[f"Physical / {side}_swing_sum_s"] = data["last_air_s"][:, idx] * td
+-    for tag, raw in raw_rewards.items():
++        if "shoulder_pitch_dev_rad" in data:
++            values[f"Physical / {side}_shoulder_pitch_dev_rad"] = data["shoulder_pitch_dev_rad"][:, idx]
++            values[f"Physical / {side}_shoulder_pitch_abs_dev_rad"] = data["shoulder_pitch_dev_rad"][:, idx].abs()
++            values[f"Physical / {side}_shoulder_pitch_vel_sq"] = data["shoulder_pitch_vel_rps"][:, idx].square()
++    if "arm_joint_vel_rms_rps" in data:
++        # Means of squared instantaneous RMS give per-joint mean squares.
++        values["Physical / arm_joint_vel_sq"] = data["arm_joint_vel_rms_rps"].square()
++        values["Physical / arm_joint_dev_sq"] = data["arm_joint_dev_rms_rad"].square()
++        values["Physical / torso_joint_vel_sq"] = data["torso_joint_vel_rms_rps"].square()
++        values["Physical / torso_joint_dev_sq"] = data["torso_joint_dev_rms_rad"].square()
++    for tag, raw in (raw_rewards or {}).items():
+         name = tag.split(" / ")[-1]
+         if name in REWARD_WEIGHTS:
+-            values[f"Weighted / {name}"] = raw * getattr(cfg, REWARD_WEIGHTS[name])
++            values[f"Weighted / {name}"] = raw * effective_weight(cfg, name)
+     means = torch.stack([value.float().mean() for value in values.values()]).cpu().tolist()
+     return dict(zip(values, means))
 
-    except (InterruptedError, KeyboardInterrupt):
-        if arl:
-            publish_progress(log_dir, "stopped", step=timestep, total_steps=target,
-                             elapsed_s=time.monotonic() - started)
-        raise
-    except Exception as error:
-        if arl:
-            publish_progress(log_dir, "failed", step=timestep, total_steps=target,
-                             error=repr(error), elapsed_s=time.monotonic() - started)
-        raise
-    finally:
-        writer.flush()
-        writer.close()
-        env.close()
+@@ -122,6 +153,64 @@ def summarize_episode(data, dt):
+     balance = min(left, right) / max(left, right) if max(left, right) else 0.0
+     row["gait_score"] = (0.5 * (row["alternation_ratio"] or 0.0)
+                          + 0.25 * balance + 0.25 * min(min(left, right), 1.0))
++    # Upper-body metrics exist only for traces recorded with the extended logger.
++    if "shoulder_pitch_dev_rad" in data:
++        row.update(summarize_upper_body(data))
++    return row
++
++
++def summarize_upper_body(data):
++    """Measure shoulder swing amplitude, offset, coordination and arm/torso joint motion."""
++    shoulder, hip = data["shoulder_pitch_dev_rad"], data["hip_pitch_dev_rad"]
++
++    def spread(values):
++        """Return the p95 - p05 range, which ignores brief spikes."""
++        return float(np.percentile(values, 95) - np.percentile(values, 5)) if len(values) else None
++
++    def rms(values):
++        """Return the root mean square for available samples."""
++        return float(np.sqrt(np.mean(np.square(values)))) if len(values) else None
++
++    def corr(a, b):
++        """Pearson correlation, missing when either signal is too short or nearly static."""
++        if len(a) < MIN_CORRELATION_SAMPLES:
++            return None
++        if min(spread(a), spread(b)) < MIN_DYNAMIC_RANGE_RAD or a.std() == 0 or b.std() == 0:
++            return None
++        return float(np.corrcoef(a, b)[0, 1])
++
++    def mean_of(*values):
++        """Average the available values, or None when all are missing."""
++        values = [value for value in values if value is not None]
++        return float(np.mean(values)) if values else None
++
++    row = {}
++    for idx, side in enumerate(("left", "right")):
++        other = 1 - idx
++        row[f"{side}_shoulder_pitch_range_rad"] = spread(shoulder[:, idx])
++        row[f"{side}_shoulder_pitch_offset_rad"] = float(shoulder[:, idx].mean()) if len(shoulder) else None
++        row[f"{side}_shoulder_pitch_vel_rms_rps"] = rms(data["shoulder_pitch_vel_rps"][:, idx])
++        row[f"{side}_hip_pitch_range_rad"] = spread(hip[:, idx])
++        row[f"{side}_hip_pitch_vel_rms_rps"] = rms(data["hip_pitch_vel_rps"][:, idx])
++        row[f"{side}_shoulder_same_hip_pitch_corr"] = corr(shoulder[:, idx], hip[:, idx])
++        row[f"{side}_shoulder_opposite_hip_pitch_corr"] = corr(shoulder[:, idx], hip[:, other])
++        if "arm_other_dev_rms_rad" in data:
++            row[f"{side}_arm_other_offset_rms_rad"] = rms(data["arm_other_dev_rms_rad"][:, idx])
++            row[f"{side}_arm_other_vel_rms_rps"] = rms(data["arm_other_vel_rms_rps"][:, idx])
++    row["shoulder_pitch_lr_corr"] = corr(shoulder[:, 0], shoulder[:, 1])
++    row["shoulder_same_hip_pitch_corr"] = mean_of(row["left_shoulder_same_hip_pitch_corr"],
++                                                  row["right_shoulder_same_hip_pitch_corr"])
++    row["shoulder_opposite_hip_pitch_corr"] = mean_of(row["left_shoulder_opposite_hip_pitch_corr"],
++                                                      row["right_shoulder_opposite_hip_pitch_corr"])
++    # Time RMS of the per-step joint RMS equals the RMS over all joints and samples.
++    for name, key in (("arm_joint_velocity_rms_rps", "arm_joint_vel_rms_rps"),
++                      ("arm_joint_offset_rms_rad", "arm_joint_dev_rms_rad"),
++                      ("torso_joint_velocity_rms_rps", "torso_joint_vel_rms_rps"),
++                      ("torso_joint_offset_rms_rad", "torso_joint_dev_rms_rad")):
++        row[name] = rms(data[key])
++    row["waist_yaw_offset_rad"] = float(data["waist_yaw_dev_rad"].mean()) if len(shoulder) else None
++    row["waist_yaw_range_rad"] = spread(data["waist_yaw_dev_rad"])
++    row["waist_yaw_vel_rms_rps"] = rms(data["waist_yaw_vel_rps"])
+     return row
 
-    # After the loop and its cleanup have completed.
-    if arl:
-        if timestep != target:
-            raise RuntimeError("Training stopped before the requested timestep.")
-        publish_progress(log_dir, "finished", step=timestep, total_steps=target,
-                         elapsed_s=time.monotonic() - started)
 
+@@ -204,6 +293,9 @@ def save_play_plots(trace, episodes, output):
+     fig.savefig(output / "action_rate.png", dpi=150)
+     plt.close(fig)
 
-if __name__ == "__main__":
-    try:
++    if "shoulder_pitch_dev_rad_left" in trace:
++        save_upper_body_plot(trace, output)
++
+     keys = ["velocity_rmse_mps", "tilt_rms_rad", "gait_score", "survival_s"]
+     fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+     for ax, key in zip(axes.ravel(), keys):
+@@ -213,6 +305,36 @@ def save_play_plots(trace, episodes, output):
+     fig.savefig(output / "episode_distributions.png", dpi=150)
+     plt.close(fig)
+
++def save_upper_body_plot(trace, output):
++    """Plot shoulder/hip pitch deviation, shoulder velocity and arm/torso joint motion."""
++    time = trace["time_s"]
++    fig, axes = plt.subplots(4, 1, figsize=(12, 11), sharex=True)
++    for side, color in (("left", "tab:blue"), ("right", "tab:orange")):
++        axes[0].plot(time, trace[f"shoulder_pitch_dev_rad_{side}"], color=color, label=f"{side} shoulder")
++        axes[0].plot(time, trace[f"hip_pitch_dev_rad_{side}"], "--", color=color, alpha=0.6,
++                     label=f"{side} hip")
++        axes[1].plot(time, trace[f"shoulder_pitch_vel_rps_{side}"], color=color, label=f"{side} shoulder")
++    axes[2].plot(time, trace["arm_joint_vel_rms_rps"], label="arm joint RMS")
++    axes[2].plot(time, trace["torso_joint_vel_rms_rps"], label="torso joint RMS")
++    axes[2].plot(time, trace["waist_yaw_vel_rps"], "--", label="waist yaw velocity")
++    axes[3].plot(time, trace["waist_yaw_dev_rad"], label="waist yaw deviation")
++    labels = ("Pitch deviation (rad)", "Shoulder pitch velocity (rad/s)",
++              "Joint velocity (rad/s)", "Waist yaw deviation (rad)")
++    # Mark command transitions so walking and standing windows are easy to separate.
++    world_cmd = trace[["command_world_xy_x", "command_world_xy_y"]].to_numpy()
++    changes = np.flatnonzero((np.diff(world_cmd, axis=0) != 0).any(axis=1)) + 1
++    for ax, label in zip(axes, labels):
++        for idx in changes:
++            ax.axvline(time.iloc[idx], color="tab:green", linestyle="--", alpha=0.6)
++        ax.set_ylabel(label)
++        ax.legend(loc="upper right", fontsize=8)
++        ax.grid(alpha=0.3)
++    axes[-1].set_xlabel("Time (s)")
++    fig.tight_layout()
++    fig.savefig(output / "upper_body.png", dpi=150)
++    plt.close(fig)
++
++
+ def summarize_segments(data, dt, identity):
+     """Split a trajectory at world-frame command changes and evaluate each task mode."""
+     command = data["command_world_xy"]
+diff --git a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py
+index f1eb82d..3a89098 100644
+--- a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py
++++ b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env.py
+@@ -30,6 +30,19 @@ class G1GaitEnv(G1BaseEnv):
+             feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
+             self.arl_foot_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
+             self.arl_contact_ids, _ = self.contact_sensors.find_bodies(feet, preserve_order=True)
++            # Explicit [left, right] joint order for upper-body diagnostics.
++            def side_ids(name):
++                ids, _ = self._robot.find_joints([f"left_{name}", f"right_{name}"], preserve_order=True)
++                return ids
++            self.arl_shoulder_pitch_ids = side_ids("shoulder_pitch_joint")
++            self.arl_hip_pitch_ids = side_ids("hip_pitch_joint")
++            # Shoulder roll/yaw and elbow per side, summarized as RMS.
++            self.arl_arm_other_ids = [
++                self._robot.find_joints([f"{side}_shoulder_roll_joint", f"{side}_shoulder_yaw_joint",
++                                         f"{side}_elbow_joint"], preserve_order=True)[0]
++                for side in ("left", "right")
++            ]
++            self.arl_waist_yaw_ids, _ = self._robot.find_joints(["waist_yaw_joint"])
+
+         # Store one observation history per policy.
+         policy_ids = self.cfg.possible_agents if self.cfg.num_agents > 1 else ("policy",)
+@@ -374,13 +387,17 @@ class G1GaitEnv(G1BaseEnv):
+                          self.cfg.w_lin_vel_z       * lin_vel_z_penalty               + \
+                          self.cfg.w_termination     * terminate_penalty
+
++        # Arm penalties use shared weights times arm-only scales (1.0 keeps the original value).
++        # Arm tracking terms reuse the leg tracking rewards and are appended last, so 0.0 is a no-op.
+         arm_specific_rewards = self.cfg.w_deviation_arm       * joint_deviation_reward_arm       + \
+                                self.cfg.w_limits              * joint_limit_penalty_arm          + \
+                                self.cfg.w_joint_torque_limit  * joint_torque_limit_penalty_arm   + \
+-                               self.cfg.w_joint_torque        * joint_torque_penalty_arm         + \
+-                               self.cfg.w_joint_vel           * joint_vel_penalty_arm            + \
++                               self.cfg.w_joint_torque * self.cfg.w_arm_joint_torque_scale * joint_torque_penalty_arm + \
++                               self.cfg.w_joint_vel    * self.cfg.w_arm_joint_vel_scale    * joint_vel_penalty_arm    + \
+                                self.cfg.w_deviation_torso     * joint_deviation_reward_torso     + \
+-                               self.cfg.w_action_rate         * action_rate_penalty_arm
++                               self.cfg.w_action_rate  * self.cfg.w_arm_action_rate_scale  * action_rate_penalty_arm  + \
++                               self.cfg.w_arm_track_lin_vel   * lin_vel_rewards                  + \
++                               self.cfg.w_arm_track_heading   * heading_rewards
+
+         leg_specific_rewards = self.cfg.w_track_lin_vel       * lin_vel_rewards                 + \
+                                self.cfg.w_support_xy          * support_xy_penalty              + \
+@@ -425,6 +442,9 @@ class G1GaitEnv(G1BaseEnv):
+             "Diagnostics / Feet_Touchdown_Air_Time_s": (last_air_time * touchdown).mean(dim=-1),
+             "Task Reward / Leg_Linear_Velocity"    : lin_vel_rewards,
+             "Task Reward / Leg_Hip_XZ_Deviation"  : joint_deviation_reward_hip_xz,
++            # Raw arm tracking terms; their weights are the arm-only coefficients.
++            "Task Reward / Arm_Linear_Velocity"    : lin_vel_rewards,
++            "Task Reward / Arm_Heading"            : heading_rewards,
+
+             # ==========================================
+             # Task Penalty (-)
+@@ -481,6 +501,13 @@ class G1GaitEnv(G1BaseEnv):
+         liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tol)[:, cols] & (last_stance > 0)
+         arm_delta = self.actions["arm"] - self.prev_actions["arm"]
+         leg_delta = self.actions["leg"] - self.prev_actions["leg"]
++        # Pre-reset joint deviation from the default pose and joint velocity.
++        default = self._robot.data.default_joint_pos
++        def deviation(ids):
++            return self.joint_pos[:, ids] - default[:, ids]
++        def rms(x):
++            return x.square().mean(-1).sqrt()
++        arm_other = [(rms(deviation(ids)), rms(self.joint_vel[:, ids])) for ids in self.arl_arm_other_ids]
+         values = {
+             "command_world_xy": self.command_inputs_w[:, :2],
+             "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
+@@ -501,6 +528,20 @@ class G1GaitEnv(G1BaseEnv):
+             "leg_action_rate_sq": leg_delta.square().mean(-1) / self.step_dt ** 2,
+             "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(-1),
+             "speed_mps": self.root_lin_vel_w[:, :2].norm(dim=-1),
++            # Two-column entries are [left, right].
++            "shoulder_pitch_dev_rad": deviation(self.arl_shoulder_pitch_ids),
++            "shoulder_pitch_vel_rps": self.joint_vel[:, self.arl_shoulder_pitch_ids],
++            "hip_pitch_dev_rad": deviation(self.arl_hip_pitch_ids),
++            "hip_pitch_vel_rps": self.joint_vel[:, self.arl_hip_pitch_ids],
++            "arm_other_dev_rms_rad": torch.stack([dev for dev, _ in arm_other], dim=-1),
++            "arm_other_vel_rms_rps": torch.stack([vel for _, vel in arm_other], dim=-1),
++            # Instantaneous RMS across all arm (shoulder/elbow/wrist) and torso joints.
++            "arm_joint_dev_rms_rad": rms(deviation(self.arm_all_joint_ids)),
++            "arm_joint_vel_rms_rps": rms(self.joint_vel[:, self.arm_all_joint_ids]),
++            "torso_joint_dev_rms_rad": rms(deviation(self.torso_joint_ids)),
++            "torso_joint_vel_rms_rps": rms(self.joint_vel[:, self.torso_joint_ids]),
++            "waist_yaw_dev_rad": deviation(self.arl_waist_yaw_ids)[:, 0],
++            "waist_yaw_vel_rps": self.joint_vel[:, self.arl_waist_yaw_ids[0]],
+             "terminated": terminated,
+             "timeout": timeout,
+         }
+diff --git a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py
+index ceda277..3892101 100644
+--- a/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py
++++ b/src/nominal_policy/envs/G1/G1_gait/G1_gait_env_cfg.py
+@@ -53,6 +53,15 @@ class G1GaitEnvCfg(G1BaseEnvCfg):
+     w_deviation_torso:   float = 1.0e-2
+     w_action_rate:       float = 1.0e-1
+
++    # Arm-specific coefficients; defaults preserve the original reward.
++    # Scales multiply the shared penalty weights for the arm agent only.
++    w_arm_action_rate_scale:  float = 1.0
++    w_arm_joint_vel_scale:    float = 1.0
++    w_arm_joint_torque_scale: float = 1.0
++    # Optional arm-agent copies of the leg tracking rewards (off by default).
++    w_arm_track_lin_vel:      float = 0.0
++    w_arm_track_heading:      float = 0.0
++
+     # Leg rewards
+     w_track_lin_vel: float = 5.0
+     w_support_xy:     float = 0.0
 ```
 
+## ARL 지침 갱신
 
-### 평가 command schedule
-
-[src/nominal_policy/arl/g1_gait.py:121](src/nominal_policy/arl/g1_gait.py#L121)
-
-기존 commander와 history를 사용하고 reset 및 commander update 후 예정 command를 넣는다.
-
-```python
-    def _get_observations(self):
-        """Apply the scheduled command before the policy observation history is updated.
-
-        Runs after reset and commander.update() in both reset() and step(), so it overrides
-        any random resample. The next _get_dones() copies the same command into the metrics.
-        """
-        if self.arl_commands is not None:
-            cmd = self.arl_commands[self.arl_env_ids, self._schedule_index()]
-            self.commands.vel_command_w.copy_(cmd)
-            self.commands.is_standing_env.copy_(cmd[:, :2].norm(dim=-1) < 1e-6)
-            self.command_inputs_b.copy_(self.commands.command_b)
-            self.command_inputs_yaw.copy_(self.commands.command_yaw)
-            self.command_inputs_w.copy_(self.commands.command_w)
-            self.command_heading.copy_(self.commands.heading)
-        return super()._get_observations()
-```
-
-
-### Push disturbance 적용
-
-[src/nominal_policy/arl/g1_gait.py:137](src/nominal_policy/arl/g1_gait.py#L137)
-
-Body-frame delta를 world-frame으로 회전하여 실제 root velocity에 더하고 적용 내역을 수집한다.
-
-```python
-    def _pre_physics_step(self, actions):
-        """Apply each scheduled body-frame push once, before the decimated physics loop.
-
-        Matches randomizer.push_by_setting_velocity: body-frame delta rotated to world frame.
-        """
-        if self.arl_commands is not None:
-            delta_b = self.arl_pushes[self.arl_env_ids, self._schedule_index()]
-            ids = (self.arl_active & delta_b.ne(0).any(dim=-1)).nonzero().flatten()
-            self.arl_push_delta_w.zero_()
-            if ids.numel():
-                quat = self._robot.data.root_quat_w[ids]
-                delta_w = torch.cat([quat_apply(quat, delta_b[ids, :3]),
-                                     quat_apply(quat, delta_b[ids, 3:])], dim=-1)
-                velocity = self._robot.data.root_vel_w[ids] + delta_w
-                self._robot.write_root_velocity_to_sim(velocity, env_ids=ids)
-                self.arl_push_delta_w[ids] = delta_w
-        super()._pre_physics_step(actions)
-```
-
-
-### 4환경 mosaic video
-
-[src/nominal_policy/arl/g1_gait.py:163](src/nominal_policy/arl/g1_gait.py#L163)
-
-동일 physics step의 네 환경을 2×2 영상으로 기록한다. 2회 render로 stale view를 피하며 eval env spacing을 20 m로 설정했다. close에서 asset tracking을 해제한다.
-
-```python
-    def render(self, recompute=False):
-        """Render a synchronized 2x2 mosaic: env0 top-left, env1 top-right, env2/env3 bottom."""
-        if self.render_mode != "rgb_array" or self.viewport_camera_controller is None:
-            return super().render(recompute)
-        if self.num_envs != 4:
-            raise RuntimeError("Mosaic rendering expects exactly four environments.")
-        controller = self.viewport_camera_controller
-        # Create the RGB annotator before reading any view.
-        if not hasattr(self, "_rgb_annotator"):
-            super().render(recompute=False)
-        frames = []
-        try:
-            for env_id in range(self.num_envs):
-                controller.set_view_env_index(env_id)
-                controller.update_view_to_asset_root(controller.cfg.asset_name or "robot")
-                for _ in range(self.arl_render_passes):
-                    self.sim.render()
-                frames.append(np.array(super().render(recompute=True), copy=True))
-        finally:
-            controller.set_view_env_index(0)
-        return np.concatenate([np.concatenate(frames[:2], axis=1),
-                               np.concatenate(frames[2:], axis=1)], axis=0)
-```
-
-
-### 독립 Play ARL
-
-[src/nominal_policy/main/play_arl.py:94](src/nominal_policy/main/play_arl.py#L94)
-
-MAPPO checkpoint를 optimizer 없이 deterministic inference로 실행한다. 평가 전용 config와 wave별 seed를 사용하고 첫 episode를 한 번씩 평가한다.
-
-```python
-def build_env_cfg(cfg):
-    """Use the training env config, but remove random pushes/yaw and track one robot per view."""
-    env_cfg = parse_env_cfg(args.task, device=args.device, num_envs=args.num_envs)
-    env_cfg.seed = args.seed
-    cfg["agent"]["seed"] = args.seed
-    env_cfg.total_timesteps = cfg["train"]["timesteps"]
-    env_cfg.collect_arl_metrics = True
-    # Separate evaluation robots so camera views do not include neighboring robots.
-    env_cfg.scene.env_spacing = 20.0
-    # Disturbances come only from the scheduled pushes.
-    env_cfg.events.push_robot = None
-    # Fixed initial yaw makes world-frame commands and pushes comparable across candidates.
-    env_cfg.events.reset_base.params["pose_range"]["yaw"] = (0.0, 0.0)
-    # Commands are overwritten every step; a long resampling time just avoids needless resamples.
-    env_cfg.commands.resampling_time_range = (20.0, 20.0)
-    env_cfg.plotter = None
-    env_cfg.viz_data = None
-    # Even tile size keeps the 2x2 mosaic H.264 friendly (960x540).
-    env_cfg.viewer = ViewerCfg(origin_type="asset_root", asset_name="robot",
-                               env_index=0, eye=(0.0, 3.0, 0.7), lookat=(0.0, 0.0, 0.0),
-                               resolution=(480, 270))
-    return env_cfg
-```
-
-
-### Recovery 평가
-
-[src/nominal_policy/arl/metrics.py:240](src/nominal_policy/arl/metrics.py#L240)
-
-실행 여부와 성공 여부를 구분한다. 사용자 feedback으로 recovery criterion을 protocol에서 수정할 수 있다.
-
-```python
-def summarize_recovery(data, dt, identity, scenario, criteria=None):
-    """Measure transition and push recovery within their planned event windows."""
-    speed_error = np.linalg.norm(data["velocity_xy"] - data["command_xy"], axis=1)
-    criteria = criteria or {"velocity_error_mps": 0.2, "tilt_rad": 0.2, "hold_s": 0.5}
-    good = ((speed_error <= criteria["velocity_error_mps"])
-            & (data["tilt_rad"] <= criteria["tilt_rad"]))
-    hold = max(1, round(criteria["hold_s"] / dt))
-    planned = [("transition", round(t / dt)) for t, _, _ in scenario["commands"][1:]]
-    planned.extend(("push", round(t / dt)) for t, _ in scenario["pushes"])
-    planned.sort(key=lambda event: event[1])
-    rows = []
-    for i, (kind, start) in enumerate(planned):
-        later = [step for _, step in planned[i + 1:] if step > start]
-        end = min(len(good), min(later) if later else len(good))
-        executed = start < len(good)
-        if kind == "push" and executed:
-            executed = bool(np.any(data["push_delta_w"][start]))
-        success = False
-        recovery = None
-        peak_error = peak_tilt = None
-        if executed and end > start:
-            window = good[start:end]
-            if len(window) >= hold:
-                matches = np.flatnonzero(np.convolve(
-                    window.astype(int), np.ones(hold, dtype=int), mode="valid") == hold)
-                if len(matches):
-                    success = True
-                    recovery = float((matches[0] + hold) * dt)
-            peak_error = float(speed_error[start:end].max())
-            peak_tilt = float(data["tilt_rad"][start:end].max())
-        rows.append({**identity, "event": kind, "event_s": start * dt,
-                     "executed": executed, "recovered": success if executed else None,
-                     "planned_success": success,
-                     "recovery_s": recovery, "peak_error_mps": peak_error,
-                     "peak_tilt_rad": peak_tilt})
-    return rows
-```
-
-
-### CSV 및 metric 재집계
-
-[src/nominal_policy/arl/metrics.py:278](src/nominal_policy/arl/metrics.py#L278)
-
-조건부 recovery의 분모는 실행된 이벤트 수이며 미실행 이벤트의 conditional 값은 null이다. 계획 성공률, 실행률, n_planned/n_executed를 함께 집계한다. 나머지 함수는 trajectory, episode, segment 및 plot을 생성한다.
-
-```python
-def write_play_summary(output):
-    """Combine completed wave tables and aggregate scenario-specific metrics."""
-    parts = {}
-    for name in ("trajectory", "episodes", "segments", "recovery"):
-        files = sorted(output.glob(f"waves/*/{name}.csv"))
-        if files:
-            parts[name] = pd.concat([pd.read_csv(file) for file in files], ignore_index=True)
-            if name == "recovery":
-                for column in ("executed", "recovered"):
-                    parts[name][column] = parts[name][column].astype("boolean")
-                # Keep planned-event success and conditional recovery denominators distinct.
-                parts[name]["recovered"] = parts[name]["recovered"].where(parts[name]["executed"])
-                parts[name]["planned_success"] = parts[name]["recovered"].fillna(False)
-            parts[name].to_csv(output / f"{name}.csv", index=False)
-
-    rows = []
-    for table, keys in (
-        ("episodes", ["scenario"]),
-        ("segments", ["scenario", "mode"]),
-        ("recovery", ["scenario", "event"]),
-    ):
-        frame = parts.get(table)
-        if frame is None or frame.empty:
-            continue
-        for group, part in frame.groupby(keys, sort=True):
-            identity = dict(zip(keys, group if isinstance(group, tuple) else (group,)))
-            excluded = {"env_id", "wave_id", "seed", "start_s", "end_s", "event_s",
-                        "command_vx", "command_vy"}
-            columns = part.select_dtypes(include=["number", "bool"]).columns
-            for metric in columns:
-                if metric in excluded:
-                    continue
-                values = part[metric].dropna().to_numpy(dtype=float)
-                event_counts = ({"n_planned": len(part), "n_executed": int(part["executed"].sum())}
-                                if table == "recovery" else {})
-                metric_name = {"executed": "event_execution_rate",
-                               "planned_success": "planned_success_rate",
-                               "recovered": "conditional_recovery_rate"}.get(metric, metric)
-                rows.append({"table": table, **identity, **event_counts, "metric": metric_name,
-                             "mean": float(values.mean()) if len(values) else None,
-                             "p95": float(np.percentile(values, 95)) if len(values) else None,
-                             "count": len(values)})
-    df = pd.DataFrame(rows)
-    df.to_csv(output / "summary.csv", index=False)
-    (output / "summary.json").write_text(df.to_json(orient="records", indent=2))
-```
-
-
-### Train artifact export
-
-[src/nominal_policy/arl/artifacts.py:10](src/nominal_policy/arl/artifacts.py#L10)
-
-기존 AISL-RL TensorBoard utility를 재사용하여 CSV와 plot을 생성하고 verify_videos에서 ffprobe로 실제 mp4를 검증한다.
-
-```python
-def export_train_metrics(root, train_dir):
-    """Convert the recorded TensorBoard scalars into CSV and grouped plots."""
-    train_dir = Path(train_dir)
-    script = Path(root) / "AISL-RL/src/lib/utils/tensorboard_utils.py"
-    spec = importlib.util.spec_from_file_location("arl_tensorboard_utils", script)
-    utils = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(utils)
-    files = utils.find_event_files(train_dir)
-    if not files:
-        raise RuntimeError("Training exported no TensorBoard events.")
-    df = utils.read_scalars_from_event_files(files, only_common_tags=False)
-    if df.empty:
-        raise RuntimeError("Training exported no scalar metrics.")
-    df.to_csv(train_dir / "metrics.csv", index=False)
-    utils.plot_prefix_statistics(
-        {"train": files}, train_dir / "plots",
-        prefixes=["Episode", "Reward", "Task Reward", "Task Penalty",
-                  "Diagnostics", "Weighted", "Optimization", "Physical"],
-        only_common_tags=False, show=False,
-    )
-```
-
-
-### Atomic progress 및 상태 파일
-
-[src/nominal_policy/arl/progress.py:7](src/nominal_policy/arl/progress.py#L7)
-
-JSON을 atomic replace하여 monitoring 중 부분 파일 읽기를 방지한다. publish_progress와 stop_requested가 simulator 및 supervisor에서 공유된다.
-
-```python
-def write_json(path, data):
-    """Publish a complete JSON snapshot atomically on the same filesystem."""
-    path = Path(path)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(data, indent=2, allow_nan=False))
-    os.replace(temporary, path)
-```
-
-
-### 학습/평가 subprocess supervision
-
-[src/nominal_policy/arl/runner.py:37](src/nominal_policy/arl/runner.py#L37)
-
-Child PID, exit code, timed heartbeat, timeout, stop을 감시한다. train_trial과 play_trial에서 실제 artifact까지 검증한다.
-
-```python
-def run_command(root, script, arguments, directory, stop_file, timeout, status):
-    """Supervise a simulator child and return only after confirmed process exit."""
-    if timeout <= 0:
-        raise TimeoutError("ARL time budget exhausted.")
-    if stop_file.exists():
-        raise InterruptedError("ARL stop requested before launch.")
-    command = [sys.executable, "-u", str(root / script), *map(str, arguments)]
-    sentinel = directory / "STOP_CHILD"
-    env = {**os.environ, "ARL_STOP_FILE": str(sentinel)}
-    started = time.monotonic()
-    status_path = directory / "stage_status.json"
-    log = directory / f"{status['stage']}.log"
-    status.update(command=command, log=str(log), state="starting")
-    write_json(status_path, status)
-    with log.open("x") as stream:
-        process = subprocess.Popen(command, cwd=root, env=env, stdout=stream,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
-        status.update(child_pid=process.pid, state="running")
-        write_json(status_path, status)
-        last_report = 0.0
-        try:
-            while process.poll() is None:
-                elapsed = time.monotonic() - started
-                if stop_file.exists():
-                    status.update(state="stopping", reason="user_interrupt")
-                    write_json(status_path, status)
-                    status["exit_code"] = stop_child(process, sentinel)
-                    raise InterruptedError("ARL stop requested.")
-                if elapsed >= timeout:
-                    status.update(state="stopping", reason="time_budget")
-                    write_json(status_path, status)
-                    status["exit_code"] = stop_child(process, sentinel)
-                    raise TimeoutError("ARL stage time budget exhausted.")
-                if elapsed - last_report >= 30:
-                    progress = read_json(directory / "progress.json")
-                    age = time.time() - progress.get("updated_at", status["started_at"])
-                    status.update(elapsed_s=elapsed, progress=progress, heartbeat_age_s=age,
-                                  health="stale" if age > 600 else "active")
-                    write_json(status_path, status)
-                    print(f"{status['stage']}: {progress.get('state', 'initializing')} "
-                          f"step={progress.get('step')} wave={progress.get('wave')} "
-                          f"heartbeat_age_s={age:.0f}", flush=True)
-                    last_report = elapsed
-                time.sleep(1)
-            status["exit_code"] = process.returncode
-            status["progress"] = read_json(directory / "progress.json")
-            if (stop_file.exists() and status["progress"].get("state") != "finished"
-                    or process.returncode in {-signal.SIGINT, 130}):
-                raise InterruptedError("ARL stop requested.")
-            if process.returncode != 0:
-                raise subprocess.CalledProcessError(process.returncode, command)
-        finally:
-            # Avoid leaving a GPU process behind after a supervisor exception.
-            if process.poll() is None:
-                status["exit_code"] = stop_child(process, sentinel)
-            status["elapsed_s"] = time.monotonic() - started
-```
-
-
-### Stage lock 및 재시도
-
-[src/nominal_policy/arl/runner.py:179](src/nominal_policy/arl/runner.py#L179)
-
-동시에 하나의 stage만 실행한다. 중단/실패한 evaluation은 별도 attempt로 보관한다. n회 train 도달 이후에는 예정된 confirmation만 허용한다.
-
-```python
-def run_stage(root, experiment, trial, stage, timeout, seed=None):
-    """Serialize stage execution and reject launches after a stop or exhausted budget."""
-    with (experiment / ".stage.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = experiment_status(experiment)
-        if state["state"] in {"awaiting_debugging", "awaiting_user_feedback", "running"}:
-            raise RuntimeError(f"ARL stage blocked: {state['state']}")
-        if stage == "train" and state["state"] != "ready":
-            raise RuntimeError("Finish the previous evaluation and review before training.")
-        if stage == "confirm":
-            if {"trial": trial.name, "seed": seed} not in state["pending_confirmations"]:
-                raise RuntimeError("Confirmation is not pending for this checkpoint and seed.")
-            directory = trial / "confirmation" / f"seed_{seed}"
-            directory.parent.mkdir(exist_ok=True)
-        else:
-            directory = trial / stage
-        if stage != "train" and directory.exists():
-            previous = read_json(directory / "stage_status.json")
-            if previous.get("state") in {"failed", "interrupted"}:
-                directory.rename(directory.with_name(f"{directory.name}_attempt_{time.time_ns()}"))
-        _run_stage(root, experiment, trial, stage, timeout, directory, seed)
-```
-
-
-### 성공 횟수와 연속 학습 오류
-
-[src/nominal_policy/arl/experiment.py:61](src/nominal_policy/arl/experiment.py#L61)
-
-성공 train만 n에 포함한다. 실패 시 연속 오류 횟수를 올리며 성공 또는 중단으로 초기화한다. 연속 2회 오류에 대한 await 상태를 결정한다.
-
-```python
-def experiment_status(experiment):
-    """Reconstruct successful training count and consecutive errors from durable records."""
-    protocol = read_json(experiment / "protocol.json")
-    records = attempts(experiment)
-    successes = sum(train.get("state") == "succeeded" for _, train, _ in records)
-    acknowledged = read_json(experiment / "resume.json").get("after_trial", "")
-    errors = 0
-    for trial, train, _ in records:
-        if trial.name <= acknowledged:
-            continue
-        state = train.get("state")
-        if state == "failed":
-            errors += 1
-        elif state in {"succeeded", "interrupted"}:
-            errors = 0
-    active = next(((trial.name, stage["stage"]) for trial, train, play in records
-                   for stage in (train, play, *(info for _, info in confirmations(trial)))
-                   if stage.get("state") in ACTIVE), None)
-    pending = [trial.name for trial, train, play in records
-               if train.get("state") == "succeeded"
-               and (play.get("state") != "succeeded" or not reviewed(trial))]
-    limit = protocol.get("n", 6)
-    best = selected_best(experiment, records)
-    pending_confirmations = []
-    if successes >= limit and not pending and best is not None:
-        baseline = next(trial.name for trial, train, _ in records if train.get("state") == "succeeded")
-        for trial_name in dict.fromkeys((baseline, best["trial"])):
-            for seed in protocol.get("confirmation_seeds", []):
-                path = experiment / trial_name / "confirmation" / f"seed_{seed}" / "stage_status.json"
-                if read_json(path).get("state") != "succeeded":
-                    pending_confirmations.append({"trial": trial_name, "seed": seed})
-    if errors >= 2 or (experiment / "DEBUG_STOP").exists():
-        state = "awaiting_debugging"
-    elif (experiment / "STOP").exists():
-        state = "awaiting_user_feedback"
-    elif active:
-        state = "running"
-    elif pending:
-        state = "awaiting_evaluation_or_review"
-    elif successes >= limit and best is None:
-        state = "awaiting_best_selection"
-    elif pending_confirmations:
-        state = "awaiting_confirmation"
-    elif successes >= limit:
-        state = "awaiting_user_feedback"
-    else:
-        state = "ready"
-    return {
-        "state": state, "successful_trainings": successes, "n": limit,
-        "attempted_trainings": sum(bool(train) for _, train, _ in records),
-        "consecutive_train_errors": errors, "active": active,
-        "pending_trials": pending, "protocol_version": protocol.get("version"),
-        "pending_confirmations": pending_confirmations,
-        "updated_at": time.time(),
-    }
-```
-
-
-### 디버깅 중단 및 보고서
-
-[src/nominal_policy/arl/experiment.py:257](src/nominal_policy/arl/experiment.py#L257)
-
-연속 오류 시 write_debug_consult에서 기존 consult.md를 새로 작성하고 DEBUG_STOP을 기록한다. 원인 로그, 종료 코드, 진행 상태와 재현 command를 남긴 뒤 Codex가 구체적 fix와 검증 계획을 제안하고 사용자와 확인한다. 일반적으로 comparison과 REPORT를 계속 갱신한다.
-
-```python
-def refresh(root, experiment):
-    """Update the experiment report and stop immediately on the second train error."""
-    status = experiment_status(experiment)
-    records = attempts(experiment)
-    if status["consecutive_train_errors"] >= 2 and not (experiment / "DEBUG_STOP").exists():
-        write_debug_consult(root, experiment, records)
-    best = write_comparison(experiment, records)
-    status["best_trial"] = best["trial"] if best else None
-    write_json(experiment / "status.json", status)
-    write_report(experiment, status, records, best)
-    return status
-```
-
-
-### User feedback 및 version 변경
-
-[src/nominal_policy/arl/experiment.py:321](src/nominal_policy/arl/experiment.py#L321)
-
-현재 실행 중인 stage가 종료된 후 새 protocol version 및 feedback을 보존한다. resume은 사용자 지시에 따라 STOP/DEBUG_STOP을 기록 이력으로 이동하고 재개한다.
-
-```python
-def revise_protocol(root, experiment, protocol, feedback):
-    """Version user-approved changes while retaining the original experiment evidence."""
-    if experiment_status(experiment)["active"]:
-        raise RuntimeError("Stop the active stage before revising the protocol.")
-    previous = read_json(experiment / "protocol.json")
-    protocol = {**previous, **protocol, "version": previous["version"] + 1}
-    if type(protocol["n"]) is not int or protocol["n"] <= 0:
-        raise ValueError("n must be a positive integer.")
-    write_json(experiment / "protocols" / f"protocol_v{protocol['version']:03d}.json", protocol)
-    write_json(experiment / "protocol.json", protocol)
-    with (experiment / "feedback.md").open("a") as stream:
-        stream.write(f"\n## Protocol v{protocol['version']} — {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                     f"{feedback}\n")
-    return refresh(root, experiment)
-```
-
-
-### 명령 실행
-
-실제 ARL 시작 시 Isaac Lab interpreter로 다음 명령을 사용한다. 첫 proposal은 `{"weights": {}, "hypothesis": "baseline"}`이며 이후에는 Codex/Claude review에 근거한 기존 weight 후보를 제시한다. 실행 경로는 unique experiment directory로 지정한다.
-
-```bash
-python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" init     --protocol src/nominal_policy/envs/G1/G1_gait/cfg/arl_protocol.json --n 6
-python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" new-trial     --proposal "$ARL_PROPOSAL"
-python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage train --timeout "$ARL_TIMEOUT"
-python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage play --timeout "$ARL_TIMEOUT"
-python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" refresh
-```
-
-Review 완료 후 decision.json에 best_trial과 다음 weight proposal을 작성한다. n에 도달하면 status.json의 pending_confirmations에 제시된 trial 및 seed를 평가한다.
-
-```bash
-python -m nominal_policy.arl.runner --experiment "$ARL_EXPERIMENT"     --trial "$ARL_TRIAL" --stage confirm --seed 201 --timeout "$ARL_TIMEOUT"
-touch "$ARL_EXPERIMENT/STOP"
-python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" revise     --protocol "$ARL_REVISED_PROTOCOL" --feedback "$ARL_FEEDBACK"
-python -m nominal_policy.arl.experiment --experiment "$ARL_EXPERIMENT" resume
-```
-
-`resume`은 실제 사용자 승인에 따라 실행한다. Herdr 관리 세션에서는 stage command를 별도 pane의 shell에 전달하고, 외부 세션에서는 nohup 또는 독립 process로 실행한다.
-
-### 검증
-
-- Python 3.11, Isaac Sim 5.1, torch 2.7 CUDA 12.8과 RTX 5080 실제 환경 사용.
-- 4 env × 48 control step 학습 2회, 4 wave/6 wave play를 각각 수행했다. 최종 smoke에서 24개 episode, train mp4 5개, play mp4 6개, play plot 96개와 실제 checkpoint·CSV를 검증했다.
-- 실제 4-step GPU push probe에서 env2 roll 1.5 rad/s, env0 forward 0.4 m/s, env1 lateral 0.5 m/s 및 command 변화가 지정 step에만 반영됨을 확인했다.
-- 실제 2400-step 제한의 소규모 train에서 첫 rollout 뒤 STOP을 요청했다. 48 step의 안전 경계에서 종료했고 성공 횟수/연속 오류 횟수는 0, 상태는 awaiting_user_feedback였다.
-- CPU synthetic stage 시험에서 실패/중단 제외, 연속 2회 오류 debug consult 및 신규 train 차단, 사용자 재개, n회 종료, confirmation gate를 검증했다.
-- Claude와 실제 독립 분석과 교차 critique를 완료했다. 48-step smoke에서 24/24 정책이 조기 실패하여 recovery 18개 event가 미실행됐고, 원본 데이터를 별도 재집계하여 계획 성공률 0, 조건부 recovery null 및 denominator 0을 검증했다. Claude의 KL 검토에서 AISL-RL CooperativeMAPPO update의 kl_threshold 직접 early-stop 분기가 확인되지 않았다. 연구용 수정 범위는 기존 weight로 유지했다.
-- 첫 play의 camera close callback 오류는 asset tracking 해제 후 수정하여 다음 실제 play에서 traceback이 사라졌다.
-- 실제 smoke 결과 보고서와 전체 artifact는 logs/ARL/G1-gait 아래에 보존했다. 이 checkpoint는 동작 검증용이며 정식 G1-gait baseline 학습은 아직 시작하지 않았다.
-
-### 최종 검증 결과 및 경로
-
-- [기본 6 wave smoke와 Codex/Claude review](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_final_20261221_155212/REPORT.md)
-- [실제 GPU push 및 command 전환 probe](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_final_20261221_155212/push_probe.log)
-- [실제 학습 STOP 검증](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_stop_20261221_155421/REPORT.md)
-- [Confirmation seed 201 검증](/home/aisl/Repos/SPINAL/logs/ARL/G1-gait/smoke_confirm_20261221_155930/REPORT.md) — 4 wave × 4 env, 16개 episode, 4개 실제 mp4, 종료 코드 0, 상태 awaiting_user_feedback. 새 protocol CLI와 conditional recovery 집계를 실제 실행하였다.
-- 별도 실제 nonzero subprocess 오류 두 번과 사용자 resume, protocol version 2 생성, 신규 train 차단 검증을 통과했다.
-- `python -m compileall -q src/nominal_policy`, `git diff --check`, Automatic RL skill validator 및 독립 신규/변경 함수 docstring 검사(52개 신규 ARL 함수) 통과.
-- Production 학습 budget 및 연구 성능은 아직 검증 대상이다. 사용자 ARL 시작 지시를 기다린다.
+`~/.codex/skills/automatic-rl/SKILL.md`와 `references/review-and-artifacts.md`를 갱신했습니다. 기본 weight-only 범위는 유지하며, 사용자가 확대 승인한 실험에서는 active reward config parameter를 protocol에 기록하고 유효 값을 snapshot하도록 규정했습니다. 내부 작업과 agent 간 대화는 영어, 사용자 채팅 및 보고서는 한국어 존댓말로 진행하는 규칙도 명시했습니다.

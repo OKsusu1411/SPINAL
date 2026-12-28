@@ -40,16 +40,18 @@ def run_command(root, script, arguments, directory, stop_file, timeout, status):
         raise TimeoutError("ARL time budget exhausted.")
     if stop_file.exists():
         raise InterruptedError("ARL stop requested before launch.")
-    command = [sys.executable, "-u", str(root / script), *map(str, arguments)]
+    script_path = root / script
+    execution_dir = script_path.parent.parent
+    command = [sys.executable, "-u", str(script_path), *map(str, arguments)]
     sentinel = directory / "STOP_CHILD"
     env = {**os.environ, "ARL_STOP_FILE": str(sentinel)}
     started = time.monotonic()
     status_path = directory / "stage_status.json"
     log = directory / f"{status['stage']}.log"
-    status.update(command=command, log=str(log), state="starting")
+    status.update(command=command, cwd=str(execution_dir), log=str(log), state="starting")
     write_json(status_path, status)
     with log.open("x") as stream:
-        process = subprocess.Popen(command, cwd=root, env=env, stdout=stream,
+        process = subprocess.Popen(command, cwd=execution_dir, env=env, stdout=stream,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         status.update(child_pid=process.pid, state="running")
         write_json(status_path, status)
@@ -73,9 +75,16 @@ def run_command(root, script, arguments, directory, stop_file, timeout, status):
                     status.update(elapsed_s=elapsed, progress=progress, heartbeat_age_s=age,
                                   health="stale" if age > 600 else "active")
                     write_json(status_path, status)
-                    print(f"{status['stage']}: {progress.get('state', 'initializing')} "
-                          f"step={progress.get('step')} wave={progress.get('wave')} "
-                          f"heartbeat_age_s={age:.0f}", flush=True)
+                    print(
+                        f"{status['stage']}: {progress.get('state', 'initializing')} "
+                        f"step={progress.get('step', '-')}/{progress.get('total_steps', '-')} "
+                        f"wave={progress.get('wave', '-')} "
+                        f"eta_s={progress.get('eta_s', '-')} "
+                        f"reward={progress.get('reward', '-')} "
+                        f"episode_steps={progress.get('episode_steps', '-')} "
+                        f"kl={progress.get('approx_kl', '-')} "
+                        f"heartbeat_age_s={age:.0f}", flush=True,
+                    )
                     last_report = elapsed
                 time.sleep(1)
             status["exit_code"] = process.returncode
@@ -117,6 +126,11 @@ def train_trial(root, trial, protocol, directory, stop_file, timeout, status):
         raise RuntimeError("Training did not reach the required final step.")
     checkpoint = directory / f"agent_{target}.pt"
     require_files(directory, [checkpoint.name, "weights.json"])
+    # Validate the effective configuration against the submitted candidate.
+    actual = read_json(directory / "weights.json")
+    for key, value in proposal["weights"].items():
+        if actual.get(key) != value:
+            raise RuntimeError(f"Reward parameter mismatch: {key}")
     status["state"] = "verifying_artifacts"
     write_json(directory / "stage_status.json", status)
     export_train_metrics(root, directory)
@@ -137,7 +151,7 @@ def train_trial(root, trial, protocol, directory, stop_file, timeout, status):
     videos = verify_videos(directory / "videos")
     if target >= 4000 and len(videos) != 5:
         raise RuntimeError("Expected five training video clips.")
-    write_json(trial / "weights.json", read_json(directory / "weights.json"))
+    write_json(trial / "weights.json", actual)
     status["checkpoint"] = str(checkpoint)
 
 
@@ -150,30 +164,49 @@ def play_trial(root, trial, protocol, directory, stop_file, timeout, status):
     run_command(root, "src/nominal_policy/main/play_arl.py",
                 ["--checkpoint", checkpoint, "--output-dir", directory,
                  "--task", "G1-gait", "--seed", protocol["eval_seed"],
-                 "--num_envs", 4, "--episodes", protocol["eval_episodes"],
+                 "--num_envs", protocol["eval_envs"],
                  "--protocol", trial.parent / "protocol.json"],
                 directory, stop_file, timeout, status)
-    waves = protocol["eval_episodes"]
-    progress = read_json(directory / "progress.json")
-    if (progress.get("state") != "finished" or progress.get("wave") != waves
-            or progress.get("completed_episodes") != 4 * waves):
-        raise RuntimeError("Play did not complete all planned episodes.")
     status["state"] = "verifying_artifacts"
     write_json(directory / "stage_status.json", status)
+    verify_play_artifacts(directory, protocol)
+
+
+def verify_play_artifacts(directory, protocol):
+    """Validate complete play evidence: one episode per env from a single reset (protocol v5)."""
+    envs = protocol["eval_envs"]
+    if protocol.get("eval_episodes") != 1:
+        raise RuntimeError("Evaluation expects exactly one episode per environment.")
+    waves = 1
+    progress = read_json(directory / "progress.json")
+    if (progress.get("state") != "finished" or progress.get("wave") != waves
+            or progress.get("completed_episodes") != envs):
+        raise RuntimeError("Play did not complete all planned episodes.")
     require_files(directory, ["trajectory.csv", "episodes.csv", "segments.csv",
                               "recovery.csv", "summary.csv", "summary.json",
                               "scenario_manifest.json"])
     with (directory / "episodes.csv").open(newline="") as stream:
         episodes = [(int(row["wave_id"]), int(row["env_id"])) for row in csv.DictReader(stream)]
-    expected = [(wave, env) for wave in range(waves) for env in range(4)]
+    expected = [(wave, env) for wave in range(waves) for env in range(envs)]
     if sorted(episodes) != expected:
         raise RuntimeError("Evaluation episode IDs are incomplete or duplicated.")
+    plots = ["tracking.png", "gait.png", "action_rate.png", "episode_distributions.png"]
+    if protocol.get("version", 1) >= 2:
+        plots.append("upper_body.png")
+        with (directory / "segments.csv").open(newline="") as stream:
+            columns = csv.DictReader(stream).fieldnames or []
+        required = {"left_shoulder_pitch_range_rad", "right_shoulder_pitch_range_rad",
+                    "shoulder_pitch_lr_corr"}
+        if not required.issubset(columns):
+            raise RuntimeError("Upper-body segment metrics are missing.")
     for wave in range(waves):
         verify_videos(directory / "videos" / f"wave_{wave:02d}")
-        for env in range(4):
-            require_files(directory / "plots" / f"wave_{wave:02d}" / f"env_{env}",
-                          ["tracking.png", "gait.png", "action_rate.png",
-                           "episode_distributions.png"])
+        if protocol.get("evaluation_reset_velocity"):
+            initial = read_json(directory / f"initial_velocity_wave_{wave:02d}.json")
+            if len(initial) != envs or any(len(row) != 6 or not all(map(math.isfinite, row)) for row in initial):
+                raise RuntimeError("Invalid initial root velocity evidence.")
+        for env in range(envs):
+            require_files(directory / "plots" / f"wave_{wave:02d}" / f"env_{env}", plots)
 
 
 def run_stage(root, experiment, trial, stage, timeout, seed=None):
@@ -190,6 +223,15 @@ def run_stage(root, experiment, trial, stage, timeout, seed=None):
                 raise RuntimeError("Confirmation is not pending for this checkpoint and seed.")
             directory = trial / "confirmation" / f"seed_{seed}"
             directory.parent.mkdir(exist_ok=True)
+        elif stage == "reeval":
+            # Evaluation-only replay of an earlier checkpoint under the current protocol.
+            version = read_json(experiment / "protocol.json")["version"]
+            played = read_json(trial / "play" / "stage_status.json")
+            if read_json(trial / "train" / "stage_status.json").get("state") != "succeeded":
+                raise RuntimeError("Re-evaluation requires a verified training result.")
+            if played.get("state") == "succeeded" and played.get("protocol_version", 0) >= version:
+                raise RuntimeError("Primary play already uses the current protocol.")
+            directory = trial / f"reeval_v{version:03d}"
         else:
             directory = trial / stage
         if stage != "train" and directory.exists():
@@ -246,7 +288,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--experiment", type=Path, required=True)
     parser.add_argument("--trial", required=True)
-    parser.add_argument("--stage", choices=["train", "play", "confirm"], required=True)
+    parser.add_argument("--stage", choices=["train", "play", "confirm", "reeval"], required=True)
     parser.add_argument("--seed", type=int, help="Required confirmation seed for --stage confirm.")
     parser.add_argument("--timeout", type=float, required=True)
     args = parser.parse_args()

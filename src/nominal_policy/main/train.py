@@ -101,11 +101,17 @@ def main():
         weights = json.loads(Path(args_cli.arl_weights).read_text())
         if not isinstance(weights, dict):
             raise ValueError("Reward weights must be a JSON object.")
+        # Tune active reward parameters without changing reset or termination rules.
+        reward_parameters = {name for name in dir(env_cfg) if name.startswith("w_")}
+        reward_parameters.update({"single_contact_window", "air_time_threshold", "z_c",
+                                  "arm_pose_stand_scale", "ang_momentum_scale"})
         for key, value in weights.items():
-            if not key.startswith("w_") or not hasattr(env_cfg, key):
-                raise ValueError(f"Unknown reward weight: {key}")
+            if key not in reward_parameters or not hasattr(env_cfg, key):
+                raise ValueError(f"Unknown reward parameter: {key}")
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"Invalid reward weight: {key}")
+                raise ValueError(f"Invalid reward parameter: {key}")
+            if key in {"single_contact_window", "z_c", "arm_pose_stand_scale", "ang_momentum_scale"} and value <= 0:
+                raise ValueError(f"Reward parameter must be positive: {key}")
             setattr(env_cfg, key, float(value))
         env_cfg.collect_arl_metrics = True
     if args_cli.train_steps is not None:
@@ -127,8 +133,8 @@ def main():
         log_dir = os.path.abspath(args_cli.output_dir)
         Path(log_dir).mkdir(parents=True, exist_ok=True)
     if args_cli.arl_weights is not None:
-        actual_weights = {name: getattr(env_cfg, name) for name in dir(env_cfg)
-                          if name.startswith("w_")}
+        # Preserve reward thresholds and arm-specific coefficients in every snapshot.
+        actual_weights = {name: getattr(env_cfg, name) for name in sorted(reward_parameters)}
         Path(log_dir, "weights.json").write_text(json.dumps(actual_weights, indent=2))
         publish_progress(log_dir, "initializing", step=0, total_steps=cfg["train"]["timesteps"])
         if args_cli.video:
@@ -455,7 +461,7 @@ def main():
                 if args_cli.arl_weights is not None:
                     for raw, metric in {
                         "velocity_error_sq": "velocity_rmse_mps",
-                        "heading_error_sq": "heading_rmse_rad",
+                        "yaw_rate_error_sq": "yaw_rate_rmse_rps",
                         "tilt_sq": "tilt_rms_rad",
                         "vertical_velocity_sq": "vertical_velocity_rms_mps",
                         "arm_action_rate_sq": "arm_action_rate_rms_per_s",

@@ -17,6 +17,7 @@ from isaaclab.utils.math import quat_apply_inverse, yaw_quat, euler_xyz_from_qua
 from lib.domain_randomizer.commander import UniformNonHolonomicCommand, UniformVelocityCommand
 from lib.env.G1.base.G1_base_env import G1BaseEnv
 from .G1_gait_env_cfg import G1GaitEnvCfg
+from .commands import BodyVelocityCommand
 
 # TODO: 아직 학습이 제대로 되지 않음 Reward shaping 필요
 
@@ -30,6 +31,19 @@ class G1GaitEnv(G1BaseEnv):
             feet = ["left_ankle_roll_link", "right_ankle_roll_link"]
             self.arl_foot_ids, _ = self._robot.find_bodies(feet, preserve_order=True)
             self.arl_contact_ids, _ = self.contact_sensors.find_bodies(feet, preserve_order=True)
+            # Explicit [left, right] joint order for upper-body diagnostics.
+            def side_ids(name):
+                ids, _ = self._robot.find_joints([f"left_{name}", f"right_{name}"], preserve_order=True)
+                return ids
+            self.arl_shoulder_pitch_ids = side_ids("shoulder_pitch_joint")
+            self.arl_hip_pitch_ids = side_ids("hip_pitch_joint")
+            # Shoulder roll/yaw and elbow per side, summarized as RMS.
+            self.arl_arm_other_ids = [
+                self._robot.find_joints([f"{side}_shoulder_roll_joint", f"{side}_shoulder_yaw_joint",
+                                         f"{side}_elbow_joint"], preserve_order=True)[0]
+                for side in ("left", "right")
+            ]
+            self.arl_waist_yaw_ids, _ = self._robot.find_joints(["waist_yaw_joint"])
 
         # Store one observation history per policy.
         policy_ids = self.cfg.possible_agents if self.cfg.num_agents > 1 else ("policy",)
@@ -74,9 +88,12 @@ class G1GaitEnv(G1BaseEnv):
                                                              r".*_wrist_(roll|pitch|yaw)_joint",])
         
         self.swing_joint_ids, _ = self._robot.find_joints([r".*_shoulder_pitch_joint"])
+        # Arm bodies (shoulder/elbow/wrist incl. hand) for the momentum contribution split.
+        self.arm_body_ids, _ = self._robot.find_bodies([r".*_shoulder_.*_link", r".*_elbow_link",
+                                                        r".*_wrist_.*"])
 
         # Commands for reference generator
-        self.commands = UniformVelocityCommand(self.cfg.commands, self._robot, self.device)
+        self.commands = BodyVelocityCommand(self.cfg.commands, self._robot, self.device)
 
         # Action Mapping
         self.mapping_sort_ids = torch.argsort(torch.tensor(self.total_arm_joint_ids + self.total_leg_joint_ids, device=self.device))
@@ -102,7 +119,8 @@ class G1GaitEnv(G1BaseEnv):
         self.command_inputs_b   = torch.zeros((self.num_envs, 3), dtype=torch.float, device=self.device)
         self.command_inputs_w   = torch.zeros((self.num_envs, 3), dtype=torch.float, device=self.device)
         self.command_inputs_yaw = torch.zeros((self.num_envs, 3), dtype=torch.float, device=self.device)
-        self.command_heading    = torch.zeros((self.num_envs, 1), dtype=torch.float, device=self.device)
+        # Raw command intent (vx, vy, wz) in the robot yaw frame.
+        self.command_intent     = torch.zeros((self.num_envs, 3), dtype=torch.float, device=self.device)
         self.air_time           = torch.zeros((self.num_envs, 2), dtype=torch.float, device=self.device)
         self.contact_time       = torch.zeros((self.num_envs, 2), dtype=torch.float, device=self.device)
         self.foot_pos_w         = torch.zeros((self.num_envs, 2, 3), dtype=torch.float, device=self.device)
@@ -110,6 +128,8 @@ class G1GaitEnv(G1BaseEnv):
 
         # Robot property
         self.robot_mass = self._robot.data.default_mass.to(self.device)
+        inertia = self._robot.data.default_inertia
+        self.robot_inertia = inertia.reshape(*inertia.shape[:2], 3, 3).to(self.device)  # CoM inertia, link frame
         self.total_mass = self._robot.data.default_mass.sum(dim=-1).to(self.device)
 
         # Contact states
@@ -213,6 +233,9 @@ class G1GaitEnv(G1BaseEnv):
 
 
     def _get_observations(self) -> dict[str, torch.Tensor] | torch.Tensor:
+        # Publish the command after commander.update() so the action and the next reward
+        # see the same command snapshot.
+        self._cache_commands(self._robot._ALL_INDICES)
         if self.cfg.num_agents > 1:
             # Multi Agent
             observations = {
@@ -291,13 +314,13 @@ class G1GaitEnv(G1BaseEnv):
     def _get_rewards(self) -> torch.Tensor:
         # Tracking command
         lin_vel_error = torch.square(self.command_inputs_yaw[:, :2] - self.vel_yaw[:, :2])
-        lin_vel_error *= 1 / torch.square(1 + torch.norm(self.command_inputs_yaw[:, :2], dim=-1)).unsqueeze(-1)
+        # lin_vel_error *= 1 / torch.square(1 + torch.norm(self.command_inputs_yaw[:, :2], dim=-1)).unsqueeze(-1)
         lin_vel_error = torch.sum(lin_vel_error, dim=-1)
         lin_vel_rewards = torch.exp(-lin_vel_error / 0.5**2)
 
-        # Heading error
-        heading_error = torch.square(wrap_to_pi(self.command_heading - self.root_heading)).squeeze(-1)
-        heading_rewards = torch.exp(-heading_error / 0.5**2)
+        # Yaw-rate tracking of the body-frame command (no heading target).
+        yaw_rate_error = torch.square(self.command_inputs_b[:, 2] - self.root_ang_vel_w[:, 2])
+        ang_vel_rewards = torch.exp(-yaw_rate_error / 0.5**2)
 
         # Height
         height_error  = torch.square(self.root_pos_w[:, 2] - self.z_c)
@@ -322,6 +345,14 @@ class G1GaitEnv(G1BaseEnv):
         touchdown = first_contact & (last_air_time > 0.0)
         air_time_rewards = ((last_air_time - self.cfg.air_time_threshold) * touchdown).sum(dim=-1)
 
+        # Stand-still command (zero linear and yaw rate): give full gait rewards so
+        # stepping in place is not rewarded. Turning in place keeps the normal gait rewards.
+        linear_cmd = torch.norm(self.command_intent[:, :2], dim=-1) >= 1e-6
+        yaw_cmd = self.command_intent[:, 2].abs() >= 1e-6
+        stand_cmd = ~linear_cmd & ~yaw_cmd
+        single_contact_rewards = torch.where(stand_cmd, torch.ones_like(single_contact_rewards), single_contact_rewards)
+        air_time_rewards = torch.where(stand_cmd, torch.ones_like(air_time_rewards), air_time_rewards)
+
         # Termination
         terminate_penalty = -self.reset_terminated.float()
         
@@ -339,9 +370,21 @@ class G1GaitEnv(G1BaseEnv):
         # joint_deviation_penalty_hip_xz     = -torch.sum(torch.abs(self.deviation_hip_xz), dim=-1)
         # joint_deviation_penalty_arm        = -torch.sum(torch.abs(self.deviation_arms), dim=1)
         # joint_deviation_penalty_torso      = -torch.sum(torch.abs(self.deviation_torso), dim=1)
-        joint_deviation_reward_hip_xz     = torch.sum(torch.exp(-torch.abs(self.deviation_hip_xz/ 1.0**2)), dim=1)
-        joint_deviation_reward_arm        = torch.sum(torch.exp(-torch.abs(self.deviation_arms/ 1.0**2)), dim=1)
-        joint_deviation_reward_torso      = torch.sum(torch.exp(-torch.abs(self.deviation_torso/ 1.0**2)), dim=1)
+        joint_deviation_penalty_hip_xz     = -torch.sum(torch.exp(torch.abs(self.deviation_hip_xz/ 1.5**2)), dim=1)
+        joint_deviation_penalty_arm        = -torch.sum(torch.exp(torch.abs(self.deviation_arms/ 1.5**2)), dim=1)
+        joint_deviation_penalty_torso      = -torch.sum(torch.exp(torch.abs(self.deviation_torso/ 1.5**2)), dim=1)
+
+        # # Arm pose penalty while standing still: mean Huber loss of normalized deviation,
+        # # so large single-joint offsets keep a gradient (0 when moving or turning).
+        # arm_pose_dev = torch.abs(self.deviation_arms / self.cfg.arm_pose_stand_scale)
+        # arm_pose_loss = torch.where(arm_pose_dev <= 1.0, 0.5 * arm_pose_dev.square(), arm_pose_dev - 0.5)
+        # arm_pose_stand_penalty = -arm_pose_loss.mean(dim=1) * stand_cmd.float()
+
+        # # Arm swing that cancels the legs' yaw angular momentum (indirect coordination),
+        # # active only for straight translation (no yaw command).
+        # rel_yaw_momentum = self.compute_relative_yaw_momentum().sum(dim=1)
+        # straight_cmd = (linear_cmd & ~yaw_cmd).float()
+        # ang_momentum_rewards = torch.exp(-torch.square(rel_yaw_momentum / self.cfg.ang_momentum_scale)) * straight_cmd
 
         # Velocity penalty
         ang_vel_xy_penalty                 = -torch.sum(torch.square(self.root_ang_vel_b[:, :2]), dim=1)
@@ -374,18 +417,24 @@ class G1GaitEnv(G1BaseEnv):
                          self.cfg.w_lin_vel_z       * lin_vel_z_penalty               + \
                          self.cfg.w_termination     * terminate_penalty
         
-        arm_specific_rewards = self.cfg.w_deviation_arm       * joint_deviation_reward_arm       + \
+        # Arm penalties use shared weights times arm-only scales (1.0 keeps the original value).
+        # Arm tracking terms reuse the leg tracking rewards and are appended last, so 0.0 is a no-op.
+        arm_specific_rewards = self.cfg.w_deviation_arm       * joint_deviation_penalty_arm       + \
                                self.cfg.w_limits              * joint_limit_penalty_arm          + \
                                self.cfg.w_joint_torque_limit  * joint_torque_limit_penalty_arm   + \
-                               self.cfg.w_joint_torque        * joint_torque_penalty_arm         + \
-                               self.cfg.w_joint_vel           * joint_vel_penalty_arm            + \
-                               self.cfg.w_deviation_torso     * joint_deviation_reward_torso     + \
-                               self.cfg.w_action_rate         * action_rate_penalty_arm           
+                               self.cfg.w_joint_torque * self.cfg.w_arm_joint_torque_scale * joint_torque_penalty_arm + \
+                               self.cfg.w_joint_vel    * self.cfg.w_arm_joint_vel_scale    * joint_vel_penalty_arm    + \
+                               self.cfg.w_deviation_torso     * joint_deviation_penalty_torso     + \
+                               self.cfg.w_action_rate  * self.cfg.w_arm_action_rate_scale  * action_rate_penalty_arm  + \
+                               self.cfg.w_arm_track_lin_vel   * lin_vel_rewards                  + \
+                               self.cfg.w_arm_track_ang_vel   * ang_vel_rewards                  
+                            #    self.cfg.w_arm_pose_stand      * arm_pose_stand_penalty           + \
+                            #    self.cfg.w_arm_ang_momentum    * ang_momentum_rewards
 
         leg_specific_rewards = self.cfg.w_track_lin_vel       * lin_vel_rewards                 + \
                                self.cfg.w_support_xy          * support_xy_penalty              + \
-                               self.cfg.w_deviation_hip       * joint_deviation_reward_hip_xz   + \
-                               self.cfg.w_track_heading       * heading_rewards                 + \
+                               self.cfg.w_deviation_hip       * joint_deviation_penalty_hip_xz   + \
+                               self.cfg.w_track_ang_vel       * ang_vel_rewards                 + \
                                self.cfg.w_limits              * joint_limit_penalty_leg         + \
                                self.cfg.w_joint_torque_limit  * joint_torque_limit_penalty_leg  + \
                                self.cfg.w_joint_torque        * joint_torque_penalty_leg        + \
@@ -414,21 +463,32 @@ class G1GaitEnv(G1BaseEnv):
             # Task Reward (+)
             # ==========================================
             "Task Reward / Common_Height": height_rewards,
-            "Task Penalty / Common_Termination": terminate_penalty,
             "Task Reward / Common_Flat"            : upright_rewards,
-            "Task Reward / Common_Heading"         : heading_rewards,
-            "Task Reward / Common_Torso_Deviation": joint_deviation_reward_torso,
-            "Task Reward / Arm_Deviation"         : joint_deviation_reward_arm,
+            "Task Reward / Common_Ang_Vel"         : ang_vel_rewards,
             "Task Reward / Leg_Single_Contact"     : single_contact_rewards,
             "Task Reward / Leg_Feet_Air_Time"      : air_time_rewards,
             "Diagnostics / Feet_Touchdown_Fraction": touchdown.float().mean(dim=-1),
             "Diagnostics / Feet_Touchdown_Air_Time_s": (last_air_time * touchdown).mean(dim=-1),
             "Task Reward / Leg_Linear_Velocity"    : lin_vel_rewards,
-            "Task Reward / Leg_Hip_XZ_Deviation"  : joint_deviation_reward_hip_xz,
+            # Raw arm tracking terms; their weights are the arm-only coefficients.
+            "Task Reward / Arm_Linear_Velocity"    : lin_vel_rewards,
+            "Task Reward / Arm_Ang_Vel"            : ang_vel_rewards,
+            # "Task Penalty / Arm_Pose_Stand"        : arm_pose_stand_penalty,
+            # "Task Reward / Arm_Ang_Momentum"       : ang_momentum_rewards,
+            # "Diagnostics / Rel_Yaw_Momentum_Abs"   : rel_yaw_momentum.abs(),
+            # Command-mode occupancy (raw intent).
+            "Diagnostics / Mode_Stand"             : stand_cmd.float(),
+            "Diagnostics / Mode_Turn"              : (~linear_cmd & yaw_cmd).float(),
+            "Diagnostics / Mode_Backward"          : (self.command_intent[:, 0] < 0).float(),
+            "Diagnostics / Mode_Arc"               : (linear_cmd & yaw_cmd).float(),
 
             # ==========================================
             # Task Penalty (-)
             # ==========================================
+            "Task Penalty / Common_Termination": terminate_penalty,
+            "Task Penalty / Common_Torso_Deviation": joint_deviation_penalty_torso,
+            "Task Penalty / Arm_Deviation"         : joint_deviation_penalty_arm,
+            "Task Penalty / Leg_Hip_XZ_Deviation"  : joint_deviation_penalty_hip_xz,
             "Task Penalty / Common_Ang_Vel_XY"     : ang_vel_xy_penalty,
             "Task Penalty / Common_Lin_Vel_Z"      : lin_vel_z_penalty,
             "Task Penalty / Arm_Joint_Limit"       : joint_limit_penalty_arm,
@@ -481,12 +541,26 @@ class G1GaitEnv(G1BaseEnv):
         liftoff = sensor.compute_first_air(self.step_dt, abs_tol=tol)[:, cols] & (last_stance > 0)
         arm_delta = self.actions["arm"] - self.prev_actions["arm"]
         leg_delta = self.actions["leg"] - self.prev_actions["leg"]
+        # Pre-reset joint deviation from the default pose and joint velocity.
+        default = self._robot.data.default_joint_pos
+        def deviation(ids):
+            return self.joint_pos[:, ids] - default[:, ids]
+        def rms(x):
+            return x.square().mean(-1).sqrt()
+        arm_other = [(rms(deviation(ids)), rms(self.joint_vel[:, ids])) for ids in self.arl_arm_other_ids]
+        momentum = self.compute_relative_yaw_momentum()
         values = {
             "command_world_xy": self.command_inputs_w[:, :2],
+            # Body-frame command (vx, vy, yaw rate): constant within a command segment.
+            "command_h": self.command_intent,
+            "command_yaw_rate_rps": self.command_intent[:, 2],
+            "yaw_rate_rps": self.root_ang_vel_w[:, 2],
+            "rel_yaw_momentum": momentum.sum(dim=1),
+            "rel_yaw_momentum_arms": momentum[:, self.arm_body_ids].sum(dim=1),
+            "arm_joint_dev_max_rad": deviation(self.arm_all_joint_ids).abs().amax(dim=1),
             "vertical_velocity_mps": self.root_lin_vel_w[:, 2],
             "command_xy": self.command_inputs_yaw[:, :2],
             "velocity_xy": self.vel_yaw[:, :2],
-            "heading_rad": wrap_to_pi(self.command_heading - self.root_heading).squeeze(-1),
             "tilt_rad": torch.acos((-self.projected_gravity[:, 2]).clamp(-1, 1)),
             "root_height_m": self.root_pos_w[:, 2],
             "root_pos_w": self.root_pos_w,
@@ -501,6 +575,20 @@ class G1GaitEnv(G1BaseEnv):
             "leg_action_rate_sq": leg_delta.square().mean(-1) / self.step_dt ** 2,
             "power_w": (self._robot.data.applied_torque * self.joint_vel).abs().sum(-1),
             "speed_mps": self.root_lin_vel_w[:, :2].norm(dim=-1),
+            # Two-column entries are [left, right].
+            "shoulder_pitch_dev_rad": deviation(self.arl_shoulder_pitch_ids),
+            "shoulder_pitch_vel_rps": self.joint_vel[:, self.arl_shoulder_pitch_ids],
+            "hip_pitch_dev_rad": deviation(self.arl_hip_pitch_ids),
+            "hip_pitch_vel_rps": self.joint_vel[:, self.arl_hip_pitch_ids],
+            "arm_other_dev_rms_rad": torch.stack([dev for dev, _ in arm_other], dim=-1),
+            "arm_other_vel_rms_rps": torch.stack([vel for _, vel in arm_other], dim=-1),
+            # Instantaneous RMS across all arm (shoulder/elbow/wrist) and torso joints.
+            "arm_joint_dev_rms_rad": rms(deviation(self.arm_all_joint_ids)),
+            "arm_joint_vel_rms_rps": rms(self.joint_vel[:, self.arm_all_joint_ids]),
+            "torso_joint_dev_rms_rad": rms(deviation(self.torso_joint_ids)),
+            "torso_joint_vel_rms_rps": rms(self.joint_vel[:, self.torso_joint_ids]),
+            "waist_yaw_dev_rad": deviation(self.arl_waist_yaw_ids)[:, 0],
+            "waist_yaw_vel_rps": self.joint_vel[:, self.arl_waist_yaw_ids[0]],
             "terminated": terminated,
             "timeout": timeout,
         }
@@ -570,10 +658,7 @@ class G1GaitEnv(G1BaseEnv):
         self.joint_pos[i], self.joint_vel[i] = self._robot.data.joint_pos[i], self._robot.data.joint_vel[i]
         
         # Information related to Commands Tracking
-        self.command_inputs_b[i] = self.commands.command_b[i]
-        self.command_inputs_w[i] = self.commands.command_w[i]
-        self.command_inputs_yaw[i] = self.commands.command_yaw[i]
-        self.command_heading[i] = self.commands.heading[i]
+        self._cache_commands(i)
         
         # Ilegal force (self-collision)
         self.illegal_force[i] = self.contact_sensors.data.net_forces_w[i][:, self.denied_collision_link_ids]
@@ -637,6 +722,13 @@ class G1GaitEnv(G1BaseEnv):
         self.deviation_torso[i]      = self.joint_pos[i][:, self.torso_joint_ids] - self._robot.data.default_joint_pos[i][:, self.torso_joint_ids]
     
 
+    def _cache_commands(self, i):
+        """Copy the commander state used by observations, rewards and metrics."""
+        self.command_inputs_b[i] = self.commands.command_b[i]
+        self.command_inputs_w[i] = self.commands.command_w[i]
+        self.command_inputs_yaw[i] = self.commands.command_yaw[i]
+        self.command_intent[i] = self.commands.command_h[i]
+
     def _update_viz_data(self):
         H_z_b = self.compute_body_angular_momentum()
         shoulder_joint_pos = self.joint_pos[:, self.swing_joint_ids]
@@ -647,6 +739,27 @@ class G1GaitEnv(G1BaseEnv):
         extras["viz_data"]["right_shoulder_joint_pos"] = shoulder_joint_pos[:, 1]
 
         return extras
+
+    def compute_relative_yaw_momentum(self):
+        """Per-body world-z angular momentum about the whole-body CoM, rigid part removed.
+
+        Returns (N, B); the sum over bodies is H_rel_z = (H_G - I_G @ w_pelvis)_z, so turning
+        or translating the whole body (commanded yaw, heading correction) is not counted.
+        Body i contributes I_i (w_i - w_p) + m_i r_i x (v_i - v_G - w_p x r_i).
+        """
+        data = self._robot.data
+        m = self.robot_mass                                            # (N, B)
+        p, v, w = data.body_com_pos_w, data.body_com_lin_vel_w, data.body_com_ang_vel_w
+        M = m.sum(dim=1, keepdim=True)
+        r = p - (m[..., None] * p).sum(dim=1, keepdim=True) / M[..., None]
+        v_rel = v - (m[..., None] * v).sum(dim=1, keepdim=True) / M[..., None]
+        R = matrix_from_quat(data.body_link_quat_w)
+        I_local = self.robot_inertia
+        I_w = R @ I_local @ R.transpose(-1, -2)                        # (N, B, 3, 3)
+        w_p = data.root_ang_vel_w.unsqueeze(1)                         # (N, 1, 3)
+        spin = (I_w @ (w - w_p).unsqueeze(-1)).squeeze(-1)
+        orbit = torch.cross(r, m[..., None] * (v_rel - torch.cross(w_p.expand_as(r), r, dim=-1)), dim=-1)
+        return (spin + orbit)[..., 2]
 
     def compute_body_angular_momentum(self):
         p_i_w = self._robot.data.body_com_pos_w          # body COM position
@@ -686,9 +799,8 @@ class G1GaitEnv(G1BaseEnv):
 
 @torch.jit.script
 def wrap_to_pi(angles):
-    angles %= 2*torch.pi
-    angles -= 2*torch.pi * (angles > torch.pi)
-    return angles
+    # torch.remainder keeps the result in [-pi, pi) for any input (TorchScript % is fmod).
+    return torch.remainder(angles + torch.pi, 2 * torch.pi) - torch.pi
 
 @torch.jit.script
 def smooth_sqr_wave(phase):
