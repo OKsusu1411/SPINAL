@@ -11,12 +11,12 @@ from lib.curriculum import CurriculumManagerCfg, CurriculumParamCfg
 from lib.domain_randomizer.commander import UniformVelocityCommandCfg
 from lib.env.G1.base.G1_base_env_cfg import G1BaseEnvCfg
 from lib.utils.plot_utils import PNGSavePlotter
-from .G1_spinal_terrain import G1SpinalTerrain, SurfaceMaterialRangeCfg, SpinalTerrainTileCfg
+from .G1_safe_spinal_terrain import G1SafeSpinalTerrain, SurfaceMaterialRangeCfg, SafeSpinalTerrainTileCfg
 
 
 # Training Environment
 @configclass
-class G1SpinalEnvCfg(G1BaseEnvCfg):
+class G1SafeSpinalEnvCfg(G1BaseEnvCfg):
     ## ==================== Environment parameters ==================== ##
     episode_length_s = 10.0
     sim_dt = 1/200

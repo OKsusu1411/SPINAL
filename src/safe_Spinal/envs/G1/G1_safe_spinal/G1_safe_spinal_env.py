@@ -14,12 +14,12 @@ from isaaclab.utils.math import quat_apply_inverse, yaw_quat, euler_xyz_from_qua
 
 from lib.domain_randomizer.commander import UniformNonHolonomicCommand, UniformVelocityCommand
 from lib.env.G1.base.G1_base_env import G1BaseEnv
-from .G1_spinal_env_cfg import G1SpinalEnvCfg
+from .G1_safe_spinal_env_cfg import G1SafeSpinalEnvCfg
 
 class G1SpinalEnv(G1BaseEnv):
-    cfg: G1SpinalEnvCfg
+    cfg: G1SafeSpinalEnvCfg
 
-    def __init__(self, cfg: G1SpinalEnvCfg, render_mode: str | None = None, **kwargs):
+    def __init__(self, cfg: G1SafeSpinalEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
 
         total_body_ids, _ = self.contact_sensors.find_bodies(".*")

@@ -10,7 +10,7 @@ from isaaclab.terrains.trimesh.mesh_terrains import flat_terrain
 from isaaclab.terrains.utils import create_prim_from_mesh
 
 from lib.terrain.wall_box_terrain import WallBoxTerrain, WallBoxTerrainCfg
-from .G1_spinal_env_cfg import G1SpinalEnvCfg
+from .G1_safe_spinal_env_cfg import G1SafeSpinalEnvCfg
 
 @configclass
 class SurfaceMaterialRangeCfg:
@@ -24,7 +24,7 @@ class SurfaceMaterialRangeCfg:
 
 
 @configclass
-class SpinalTerrainTileCfg:
+class SafeSpinalTerrainTileCfg:
     """Final (already sampled) values of one terrain tile."""
 
     terrain_type_num: int = 0                                    # 0=Floor, 1=Wall, 2=Wall+Box
@@ -37,11 +37,11 @@ class SpinalTerrainTileCfg:
     wall_material: sim_utils.RigidBodyMaterialCfg | None = None  # Wall physics material
     box_material: sim_utils.RigidBodyMaterialCfg | None = None   # Box physics material
 
-class G1SpinalTerrain:
+class G1SafeSpinalTerrain:
     """Terrain tile API: sample final tiles from the env cfg and spawn them."""
 
     def __init__(self):
-        self.tiles: list[SpinalTerrainTileCfg] = []    # Prepared final tiles
+        self.tiles: list[SafeSpinalTerrainTileCfg] = []    # Prepared final tiles
 
     # def prepare_tiles(self, cfg: G1SpinalEnvCfg) -> list[SpinalTerrainTileCfg]:
     #     """Sample the final terrain tile list once, before the scene is created."""
@@ -84,7 +84,7 @@ class G1SpinalTerrain:
     #             self.tiles.append(tile)
     #     return self.tiles
 
-    def spawn_tiles(self, cfg: G1SpinalEnvCfg, device: str) -> torch.Tensor:
+    def spawn_tiles(self, cfg: G1SafeSpinalEnvCfg, device: str) -> torch.Tensor:
         """Spawn every prepared tile and return tile origins shaped (num_variants, 3, 3)."""
         # Terrain config
         terrain_type = cfg.terrain_type
@@ -101,7 +101,7 @@ class G1SpinalTerrain:
                 box_position = (self._sample(cfg.box_x_range, seed), self._sample(cfg.box_y_range, seed), edge / 2.0)
                 materials = [self._sample_material(r, seed) for r in
                             (cfg.floor_material_range, cfg.wall_material_range, cfg.box_material_range)]
-                tile = SpinalTerrainTileCfg(terrain_type_num=terrain_type_num, variant=variant, floor_material=materials[0])
+                tile = SafeSpinalTerrainTileCfg(terrain_type_num=terrain_type_num, variant=variant, floor_material=materials[0])
                 if terrain_type_num >= 1:
                     tile.wall_size, tile.wall_position, tile.wall_material = cfg.wall_size, wall_position, materials[1]
                 if terrain_type_num == 2:
@@ -161,7 +161,7 @@ class G1SpinalTerrain:
 
     # ================ Debugging ================ #
     @staticmethod
-    def _validate_tile(cfg: G1SpinalEnvCfg, tile: SpinalTerrainTileCfg):
+    def _validate_tile(cfg: G1SafeSpinalEnvCfg, tile: SafeSpinalTerrainTileCfg):
         """Raise ValueError if a sampled tile is physically invalid."""
         half_tile = (cfg.terrain_tile_size[0] / 2.0, cfg.terrain_tile_size[1] / 2.0)
         aabbs = []    # Obstacle (min, max) corners in tile frame
