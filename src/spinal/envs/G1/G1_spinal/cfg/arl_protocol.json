@@ -1,0 +1,127 @@
+{
+  "version": 2,
+  "task": "G1-gait",
+  "algorithm": "MAPPO",
+  "model": "Shared",
+  "n": 6,
+  "train_seed": 42,
+  "train_envs": 4096,
+  "train_steps": 63984,
+  "eval_seed": 101,
+  "eval_envs": 16,
+  "eval_episodes": 1,
+  "confirmation_seeds": [
+    201,
+    301
+  ],
+  "scenario_source": "nominal_policy.arl.g1_gait.EVAL_SCENARIOS",
+  "weight_scope": "all active nonnegative reward cfg weights and single_contact_window, air_time_threshold, z_c; arm-specific coefficients; frozen termination rules and environment/optimizer settings",
+  "candidate_max_changed_weights": 3,
+  "consecutive_train_error_limit": 2,
+  "train_count": "verified_successes",
+  "recovery": {
+    "velocity_error_mps": 0.2,
+    "tilt_rad": 0.2,
+    "hold_s": 0.5
+  },
+  "comparison": {
+    "failure_rate_increase": 0.02,
+    "survival_decrease_s": 0.2,
+    "tracking_tilt_relative_increase": 0.05,
+    "tracking_tilt_absolute_increase": 0.02,
+    "gait_score": "0.50*alternation + 0.25*cadence_balance + 0.25*min(min_cadence_hz, 1)",
+    "gait_score_role": "legacy diagnostic only; select via cadence, swing symmetry, posture, arm dynamics and task performance",
+    "cadence_hz_per_foot_soft_targets": {
+      "slow_0.4": [
+        0.6,
+        1.2
+      ],
+      "normal_0.8": [
+        0.8,
+        1.5
+      ],
+      "fast_1.2": [
+        1.0,
+        1.7
+      ]
+    },
+    "swing_duration_soft_min_s": 0.25,
+    "swing_asymmetry_soft_max": 0.6,
+    "arm_pitch_range_soft_rad": [
+      0.1,
+      0.6
+    ],
+    "arm_coordination": "inspect signed shoulder/shoulder and shoulder/hip correlation, angular velocity, static offset, torso motion; check video and reject flailing or excessive standing movement",
+    "segment_interpretation": "separate stand/moving; report full segments and steady windows excluding first 2 s after reset or command change and recovery after pushes; short/failed trajectories remain in failure denominator",
+    "gates_reference": "Safety failure and survival gates versus replayed prior trial_000; tracking and tilt relative to replayed prior trial_002 using previous tolerances. Prefer eligible new candidate with improved symmetric cadence and arm dynamics. If none eligible, label local best provisional; do not claim it supersedes previous best."
+  },
+  "metrics": {
+    "train": [
+      "reward",
+      "weighted_rewards",
+      "episode_length",
+      "policy_loss",
+      "value_loss",
+      "entropy_loss",
+      "approx_kl",
+      "learning_rate",
+      "physical_metrics",
+      "shoulder_pitch_deviation",
+      "shoulder_pitch_velocity",
+      "arm_joint_velocity",
+      "torso_joint_velocity"
+    ],
+    "play": [
+      "failure_rate",
+      "survival_s",
+      "velocity_rmse_mps",
+      "yaw_rate_rmse_rps",
+      "tilt_rms_rad",
+      "tilt_p95_rad",
+      "root_height_mean_m",
+      "vertical_velocity_rms_mps",
+      "contact_ratios",
+      "cadence_hz",
+      "swing_stance_time",
+      "alternation",
+      "gait_score",
+      "stand_drift_m",
+      "stand_speed_rms_mps",
+      "stand_touchdowns",
+      "stance_ankle_speed_rms_mps",
+      "action_rate_rms",
+      "absolute_work_per_distance",
+      "transition_recovery",
+      "push_recovery",
+      "shoulder_pitch_range_rad",
+      "shoulder_pitch_offset_rad",
+      "shoulder_pitch_lr_corr",
+      "shoulder_hip_pitch_corr",
+      "arm_joint_velocity_rms",
+      "torso_joint_velocity_rms",
+      "initial_root_velocity",
+      "first_step_reset_artifact"
+    ]
+  },
+  "evaluation_reset_velocity": {
+    "x": [
+      -0.05,
+      0.05
+    ],
+    "y": [
+      -0.05,
+      0.05
+    ],
+    "yaw": [
+      -0.05,
+      0.05
+    ]
+  },
+  "reference_experiment": "arl_20261221_191741",
+  "reference_trials": [
+    "trial_000",
+    "trial_002"
+  ],
+  "internal_language": "English",
+  "user_report_language": "polite Korean"
+}
