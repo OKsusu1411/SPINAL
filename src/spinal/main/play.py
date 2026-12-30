@@ -16,18 +16,18 @@ parser.add_argument("--video_length", type=int, default=1000, help="Length of th
 parser.add_argument("--video_interval", type=int, default=2000, help="Interval between video recordings (in steps).")
 parser.add_argument("--disable_fabric", type=bool, default=False, help="Disable fabric and use USD I/O operations.")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
-parser.add_argument("--task", type=str, default="G1-gait-play", help="Name of the task.")
+parser.add_argument("--task", type=str, default="G1-spinal-play", help="Name of the task.")
 parser.add_argument("--checkpoint", type=str, default=None, help="Path to model checkpoint.")
 
 parser.add_argument("--algorithm",
                     type=str,
-                    default="MAPPO",
+                    default="PPO",
                     choices=["PPO", "SAC", "TD3", "MAPPO"],
                     help="The RL algorithm used for training the agent.")
 
 parser.add_argument("--model",
                     type=str,
-                    default="Shared",
+                    default="MLP",
                     choices=["MLP", "Shared", "Communet"],
                     help="The NN model used for training the agent.")
 
@@ -56,7 +56,7 @@ import collections
 from datetime import datetime
 
 import lib
-import nominal_policy.envs
+import spinal.envs
 
 from lib.utils.parse_utils import parse_env_cfg, load_cfg_from_registry
 from lib.utils.plot_utils import GIFSavePlotter

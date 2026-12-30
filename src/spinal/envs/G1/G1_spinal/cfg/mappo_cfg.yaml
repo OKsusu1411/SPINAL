@@ -43,7 +43,7 @@ agent:
 
   # logging and checkpoint
   experiment:
-    directory: "g1_gait"
+    directory: "g1_spinal"
     experiment_name: ""
     evaluation_interval: auto
     write_interval: auto

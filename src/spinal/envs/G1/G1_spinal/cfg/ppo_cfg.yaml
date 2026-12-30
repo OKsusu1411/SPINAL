@@ -6,6 +6,7 @@ models:
     clip_log_std: True
     min_log_std: -20.0
     max_log_std: 2.0
+    initial_log_std: -1.2    # initial policy std ~0.3 (read by train.py; omit for the framework default 0.0)
   value: 
     clip_actions: False
 
@@ -41,7 +42,7 @@ agent:
 
   # logging and checkpoint
   experiment:
-    directory: "g1_gait"
+    directory: "g1_spinal"
     experiment_name: ""
     evaluation_interval: auto
     write_interval: auto
