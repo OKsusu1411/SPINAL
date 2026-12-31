@@ -18,7 +18,7 @@ class G1SpinalEnvCfg(G1BaseEnvCfg):
     ## ==================== Environment parameters ==================== ##
     episode_length_s = 10.0
     sim_dt = 1/200
-    decimation = 4
+    decimation = 2
     observation_history_length: int = 5  # Number of policy observations, including the current step.
     state_history_length: int = 5  # Number of critic states, including the current step.
 
@@ -30,16 +30,16 @@ class G1SpinalEnvCfg(G1BaseEnvCfg):
 
     ## ==================== Reward Shaping ==================== ##
     # Task-space tracking rewards
-    w_track_hand_pos:     float = 1.0
-    w_track_hand_rot:     float = 1.0
-    w_track_elbow_pos:    float = 1.0
-    w_track_foot_pos:     float = 1.0
-    w_track_foot_rot:     float = 1.0
+    w_track_hand_pos:     float = 2.0
+    w_track_hand_rot:     float = 2.0
+    w_track_elbow_pos:    float = 2.0
+    w_track_foot_pos:     float = 2.0
+    w_track_foot_rot:     float = 2.0
 
     # Regularization penalties
     w_limits:             float = 10.0
     w_joint_torque_limit: float = 1.0e-5
-    w_joint_torque:       float = 1.0e-7
+    w_joint_torque:       float = 1.0e-5
     w_joint_vel:          float = 1.0e-4
     w_action_rate:        float = 0.1
     w_self_collision:     float = 1.0
@@ -88,11 +88,11 @@ class G1SpinalEnvCfg(G1BaseEnvCfg):
         # Command hold time: (3, 4) s -> (0.5, 1) s
         CurriculumParamCfg(name="resampling_time",
                            attr_path="cfg/commands/resampling_time_range",
-                           start_value=(3.0, 4.0), end_value=(0.5, 1.0), schedule="linear"),
+                           start_value=(3.0, 4.0), end_value=(0.1, 0.3), schedule="linear"),
         # Per-resample joint step: 0.05 -> 0.5 rad in ten 0.05 rad levels
         CurriculumParamCfg(name="command_speed_limit",
                            attr_path="cfg/commands/command_speed_limit",
-                           start_value=0.05, end_value=0.5, schedule="step",
+                           start_value=0.05, end_value=0.2, schedule="step",
                            schedule_kwargs={"steps": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}),
         # Gravity 0 -> 1 g; only meaningful while suspended (free fall carries no joint load)
         # CurriculumParamCfg(name="gravity_scale",
